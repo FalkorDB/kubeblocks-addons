@@ -472,6 +472,49 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
       End
     End
 
+    Context "when another shard's name differs only in its last character"
+      # regression for issue 59: removing shard-w95 also selected shard-w92
+      get_cluster_nodes_info() {
+        printf '%s\n' \
+          "a95 10.42.0.1:6379@16379,falkordb-shard-w95-0.falkordb-shard-w95-headless.default.svc master - 0 1 1 connected 0-4095" \
+          "b95 10.42.0.2:6379@16379,falkordb-shard-w95-1.falkordb-shard-w95-headless.default.svc slave a95 0 1 1 connected" \
+          "a92 10.42.0.3:6379@16379,falkordb-shard-w92-0.falkordb-shard-w92-headless.default.svc master - 0 1 2 connected 4096-8191" \
+          "b92 10.42.0.4:6379@16379,falkordb-shard-w92-1.falkordb-shard-w92-headless.default.svc slave a92 0 1 2 connected" \
+          "a59 10.42.0.5:6379@16379,falkordb-shard-w9-0.falkordb-shard-w9-headless.default.svc master - 0 1 3 connected 8192-12287" \
+          "alx 10.42.0.6:6379@16379,falkordb-shard-lnx-0.falkordb-shard-lnx-headless.default.svc myself,master - 0 1 4 connected 12288-16383"
+      }
+      setup() {
+        unset CURRENT_SHARD_ADVERTISED_PORT
+        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-w95"
+        export SERVICE_PORT="6379"
+      }
+      Before "setup"
+
+      un_setup() {
+        unset CURRENT_SHARD_COMPONENT_NAME
+        unset SERVICE_PORT
+      }
+      After "un_setup"
+
+      It "selects only the nodes of the shard being removed"
+        When call get_current_comp_nodes_for_scale_in "falkordb-shard-lnx-0.falkordb-shard-lnx-headless.default.svc" "6379"
+        The status should be success
+        The variable current_comp_primary_node should equal "falkordb-shard-w95-0.falkordb-shard-w95-headless.default.svc:6379"
+        The variable current_comp_other_nodes should equal "falkordb-shard-w95-1.falkordb-shard-w95-headless.default.svc:6379"
+        The stdout should not include "falkordb-shard-w92-"
+      End
+
+      It "does not select a longer shard name when its own name is a prefix"
+        CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-w9"
+        When call get_current_comp_nodes_for_scale_in "falkordb-shard-lnx-0.falkordb-shard-lnx-headless.default.svc" "6379"
+        The status should be success
+        The variable current_comp_primary_node should equal "falkordb-shard-w9-0.falkordb-shard-w9-headless.default.svc:6379"
+        The stdout should include "current_comp_other_nodes: "
+        The stdout should not include "falkordb-shard-w95-"
+        The stdout should not include "falkordb-shard-w92-"
+      End
+    End
+
     Context "when failed to get cluster nodes info"
       get_cluster_nodes_info() {
         return 1
@@ -2415,6 +2458,62 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
         The output should include "FalkorDB cluster scale in shard rebalance to zero successfully"
         The output should include "FalkorDB cluster scale in shard delete node falkordb-shard-98x-0.namespace.svc.cluster.local:6379 successfully"
         The output should include "FalkorDB cluster scale in shard delete node falkordb-shard-98x-1.namespace.svc.cluster.local:6379 successfully"
+      End
+    End
+
+    Context "when more nodes are selected than the shard has pods"
+      find_exist_available_node() {
+        echo "falkordb-shard-7hy-0.namespace.svc.cluster.local:6379"
+      }
+
+      get_current_comp_nodes_for_scale_in() {
+        current_comp_primary_node=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379" "falkordb-shard-98y-0.namespace.svc.cluster.local:6379")
+        current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
+      }
+
+      scale_in_shard_rebalance_to_zero() {
+        echo "rebalance called"
+        return 0
+      }
+
+      scale_in_shard_del_node() {
+        echo "del-node called"
+        return 0
+      }
+
+      setup() {
+        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
+        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
+        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1,falkordb-shard-kpl-0,falkordb-shard-kpl-1"
+        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-0.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-1.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-0.falkordb-shard-jwl-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-1.falkordb-shard-jwl-headless.kb-system.svc.cluster.local,falkordb-shard-kpl-0.falkordb-shard-kpl-headless.kb-system.svc.cluster.local,falkordb-shard-kpl-1.falkordb-shard-kpl-headless.kb-system.svc.cluster.local"
+        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
+        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local"
+        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
+        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
+        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
+        export SERVICE_PORT="6379"
+      }
+      Before "setup"
+
+      un_setup() {
+        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
+        unset CURRENT_SHARD_COMPONENT_NAME
+        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
+        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
+        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
+        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
+        unset ALL_SHARDS_COMPONENT_LIST
+        unset ALL_SHARDS_DELETING_COMPONENT_LIST
+        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
+      }
+      After "un_setup"
+
+      It "refuses to drain without rebalancing or deleting any node"
+        When call scale_in_redis_cluster_shard
+        The status should be failure
+        The error should include "Selected 3 cluster nodes to drain but shard falkordb-shard-98x has only 2 pods"
+        The output should not include "rebalance called"
+        The output should not include "del-node called"
       End
     End
 

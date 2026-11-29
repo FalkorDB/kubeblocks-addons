@@ -416,7 +416,13 @@ get_current_comp_nodes_for_scale_in() {
     local node_fqdn="$2"
     local node_role="$3"
 
-    if [[ "$node_fqdn" =~ "$CURRENT_SHARD_COMPONENT_NAME"* ]]; then
+    ## Match the pod name exactly as "<component>-<ordinal>". Shard names differ
+    ## only in a short random suffix, so anything looser can pick up a shard that
+    ## is being kept: the regex `"$name"*` this replaces applied the `*` to the
+    ## last character only, so removing shard-w95 also drained and reset shard-w92.
+    local node_pod_name="${node_fqdn%%.*}"
+    local node_pod_ordinal="${node_pod_name#"$CURRENT_SHARD_COMPONENT_NAME"-}"
+    if [[ -n "$CURRENT_SHARD_COMPONENT_NAME" && "$node_pod_ordinal" != "$node_pod_name" && "$node_pod_ordinal" =~ ^[0-9]+$ ]]; then
       if [[ "$node_role" =~ "master" && ! "$node_role" =~ "fail" ]]; then
         current_comp_primary_node+=("$node_address")
       else
@@ -1468,6 +1474,15 @@ scale_in_redis_cluster_shard() {
   shard_count=$((${#other_undeleted_component_nodes[@]} / current_comp_pod_count))
   if [ $shard_count -lt 3 ]; then
     echo "The number of shards in the cluster is less than 3 after scaling in, please check." >&2
+    return 1
+  fi
+
+  ## The drain rebalances these nodes to zero slots and then del-node resets them,
+  ## so selecting a node of another shard silently takes that shard out of the
+  ## cluster. Refuse rather than drain more nodes than this shard has pods.
+  local selected_node_count=$((${#current_comp_primary_node[@]} + ${#current_comp_other_nodes[@]}))
+  if [ "$selected_node_count" -gt "$current_comp_pod_count" ]; then
+    echo "Selected $selected_node_count cluster nodes to drain but shard $CURRENT_SHARD_COMPONENT_NAME has only $current_comp_pod_count pods (primary: ${current_comp_primary_node[*]}; others: ${current_comp_other_nodes[*]}); refusing to scale in." >&2
     return 1
   fi
 
