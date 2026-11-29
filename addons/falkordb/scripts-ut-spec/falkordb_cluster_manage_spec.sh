@@ -2557,7 +2557,7 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
           current_comp_primary_node=()
           current_comp_other_nodes=()
         }
-        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x master - 0 1 1 connected 0-16383"
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x myself,master - 0 1 1 connected 0-16383"
         When call scale_in_redis_cluster_shard
         The status should be success
         The output should include "falkordb-shard-98x-0 (id-98x-0) has already left the cluster"
@@ -2571,7 +2571,7 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
           current_comp_primary_node=()
           current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
         }
-        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x master - 0 1 1 connected 0-16383
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x myself,master - 0 1 1 connected 0-16383
 id-98x-1 10.0.0.9:6379@16379,falkordb-shard-98x-1.x slave id-98x-0 0 1 1 connected"
         When call scale_in_redis_cluster_shard
         The status should be success
@@ -2586,12 +2586,25 @@ id-98x-1 10.0.0.9:6379@16379,falkordb-shard-98x-1.x slave id-98x-0 0 1 1 connect
           current_comp_primary_node=()
           current_comp_other_nodes=()
         }
-        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x master - 0 1 1 connected 0-12287
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x myself,master - 0 1 1 connected 0-12287
 id-98x-0 10.0.0.8:6379@16379,falkordb-shard-98x-0-unmatched.x master - 0 1 2 connected 12288-16383"
         When call scale_in_redis_cluster_shard
         The status should be failure
         The error should include "falkordb-shard-98x-0 (id-98x-0) still owns or is moving slots"
         The output should not include "rebalance called"
+        The output should not include "del-node called"
+      End
+
+      It "refuses when the cluster nodes view is empty"
+        get_current_comp_nodes_for_scale_in() {
+          current_comp_primary_node=()
+          current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
+        }
+        resume_view=""
+        When call scale_in_redis_cluster_shard
+        The status should be failure
+        The error should include "does not list the node itself; refusing to resume scale in"
+        The output should not include "has already left the cluster"
         The output should not include "del-node called"
       End
 
@@ -2603,6 +2616,7 @@ id-98x-0 10.0.0.8:6379@16379,falkordb-shard-98x-0-unmatched.x master - 0 1 2 con
         get_cluster_id() {
           return 1
         }
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x myself,master - 0 1 1 connected 0-16383"
         When call scale_in_redis_cluster_shard
         The status should be failure
         The error should include "Cannot read the node id of falkordb-shard-98x-0"

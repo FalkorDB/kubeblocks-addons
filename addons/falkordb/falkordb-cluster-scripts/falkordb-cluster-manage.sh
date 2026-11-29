@@ -1458,6 +1458,13 @@ scale_in_resume_partial_drain() {
     echo "Failed to get cluster nodes info from $available_node when resuming scale in" >&2
     return 1
   fi
+  ## get_cluster_nodes_info can return success with no output when redis-cli
+  ## fails, and an empty view would make every pod look as if it had already
+  ## left. A real answer always lists the node that gave it.
+  if ! echo "$cluster_nodes_view" | awk '$3 ~ /(^|,)myself(,|$)/ { found = 1 } END { exit !found }'; then
+    echo "Cluster nodes info from $available_node does not list the node itself; refusing to resume scale in." >&2
+    return 1
+  fi
 
   local pod_fqdn pod_name pod_port pod_node_id pod_node_line
   local remaining_node_ids=()
