@@ -159,8 +159,9 @@ check_redis_server_ready() {
     check_ready_cmd="redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a $REDIS_DEFAULT_PASSWORD ping"
   fi
   output=$($check_ready_cmd)
-  set_xtrace_when_ut_mode_false
+  ## read the status before set_xtrace_when_ut_mode_false replaces it
   status=$?
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ] || [ "$output" != "PONG" ] ; then
     echo "Failed to execute the check ready command: $check_ready_cmd" >&2
     return 1
@@ -253,8 +254,9 @@ get_cluster_info() {
     command="redis-cli $REDIS_CLI_TLS_CMD -h $cluster_node -p $cluster_node_port -a $REDIS_DEFAULT_PASSWORD cluster info"
   fi
   cluster_info=$($command)
-  set_xtrace_when_ut_mode_false
+  ## read the status before set_xtrace_when_ut_mode_false replaces it
   status=$?
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ]; then
     echo "Failed to execute the get cluster info command" >&2
     return 1
@@ -272,8 +274,9 @@ get_cluster_nodes_info() {
     command="redis-cli $REDIS_CLI_TLS_CMD -h $cluster_node -p $cluster_node_port -a $REDIS_DEFAULT_PASSWORD cluster nodes"
   fi
   cluster_nodes_info=$($command)
-  set_xtrace_when_ut_mode_false
+  ## read the status before set_xtrace_when_ut_mode_false replaces it
   status=$?
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ]; then
     echo "Failed to execute the get cluster nodes info command" >&2
     return 1

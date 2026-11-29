@@ -416,7 +416,18 @@ get_current_comp_nodes_for_scale_in() {
     local node_fqdn="$2"
     local node_role="$3"
 
-    if [[ "$node_fqdn" =~ "$CURRENT_SHARD_COMPONENT_NAME"* ]]; then
+    ## Match the pod name exactly as KubeBlocks names this shard's pods:
+    ## "<component>-<ordinal>", or "<component>-<instance template>-<ordinal>"
+    ## when the shard uses instance templates. Shard names differ only in a short
+    ## random suffix, so anything looser can pick up a shard that is being kept:
+    ## the regex `"$name"*` this replaces applied the `*` to the last character
+    ## only, so removing shard-w95 also drained and reset shard-w92. A sibling
+    ## shard's name never starts with "<component>-", since every shard is named
+    ## "<cluster>-<sharding>-<suffix>" with a suffix of the same length.
+    ## Component names are DNS labels, so they carry no regex metacharacters.
+    local node_pod_name="${node_fqdn%%.*}"
+    local node_pod_name_pattern="^${CURRENT_SHARD_COMPONENT_NAME}-([a-z0-9]([-a-z0-9]*[a-z0-9])?-)?[0-9]+\$"
+    if [[ -n "$CURRENT_SHARD_COMPONENT_NAME" && "$node_pod_name" =~ $node_pod_name_pattern ]]; then
       if [[ "$node_role" =~ "master" && ! "$node_role" =~ "fail" ]]; then
         current_comp_primary_node+=("$node_address")
       else
@@ -1432,6 +1443,64 @@ sync_acl_for_redis_cluster_shard() {
   set_xtrace_when_ut_mode_false
 }
 
+## Finish a scale-in that an earlier attempt left part-way: the shard was
+## rebalanced to zero slots and some of its nodes were already deleted. Each of
+## the shard's pods is asked for its own node id, so the check does not depend on
+## how the cluster lists it. A pod whose id the cluster no longer knows is done;
+## one it still knows is deleted, but only if none of them owns or is moving a
+## slot. Anything that cannot be verified refuses, and the action retries.
+scale_in_resume_partial_drain() {
+  local available_node="$1"
+  local available_node_host="${available_node%:*}"
+  local available_node_port="${available_node##*:}"
+  local cluster_nodes_view
+  if ! cluster_nodes_view=$(get_cluster_nodes_info "$available_node_host" "$available_node_port"); then
+    echo "Failed to get cluster nodes info from $available_node when resuming scale in" >&2
+    return 1
+  fi
+  ## get_cluster_nodes_info can return success with no output when redis-cli
+  ## fails, and an empty view would make every pod look as if it had already
+  ## left. A real answer always lists the node that gave it.
+  if ! echo "$cluster_nodes_view" | awk '$3 ~ /(^|,)myself(,|$)/ { found = 1 } END { exit !found }'; then
+    echo "Cluster nodes info from $available_node does not list the node itself; refusing to resume scale in." >&2
+    return 1
+  fi
+
+  local pod_fqdn pod_name pod_port pod_node_id pod_node_line
+  local remaining_node_ids=()
+  for pod_fqdn in $(echo "$CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE" | tr ',' ' '); do
+    pod_name="${pod_fqdn%%.*}"
+    pod_port=$(get_pod_service_port_by_network_mode "$pod_name")
+    pod_node_id=$(get_cluster_id "$pod_fqdn" "$pod_port")
+    if [ $? -ne 0 ] || is_empty "$pod_node_id"; then
+      echo "Cannot read the node id of $pod_fqdn; refusing to resume scale in of shard $CURRENT_SHARD_COMPONENT_NAME." >&2
+      return 1
+    fi
+    pod_node_line=$(echo "$cluster_nodes_view" | awk -v id="$pod_node_id" '$1 == id')
+    if is_empty "$pod_node_line"; then
+      echo "$pod_name ($pod_node_id) has already left the cluster"
+      continue
+    fi
+    ## fields after the 8th are the slots the node owns or is migrating
+    if [ "$(echo "$pod_node_line" | awk '{print NF}')" -gt 8 ]; then
+      echo "$pod_name ($pod_node_id) still owns or is moving slots; refusing to scale in shard $CURRENT_SHARD_COMPONENT_NAME without evacuating it." >&2
+      return 1
+    fi
+    remaining_node_ids+=("$pod_node_id")
+  done
+
+  local node_id
+  for node_id in "${remaining_node_ids[@]}"; do
+    if scale_in_shard_del_node "$available_node" "$node_id"; then
+      echo "FalkorDB cluster scale in shard delete node $node_id successfully"
+    else
+      echo "Failed to delete the node $node_id from the cluster when resuming scale in" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 scale_in_redis_cluster_shard() {
   if is_empty "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || is_empty "$ALL_SHARDS_POD_NAME_LIST_COMBINED" || is_empty "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" || is_empty "$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE" || is_empty "$CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE"; then
     echo "Error: Required environment variable CURRENT_SHARD_COMPONENT_SHORT_NAME, ALL_SHARDS_POD_NAME_LIST_COMBINED, ALL_SHARDS_POD_FQDN_LIST_COMBINED, CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE and CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE are not set when scale in redis cluster shard" >&2
@@ -1469,6 +1538,24 @@ scale_in_redis_cluster_shard() {
   if [ $shard_count -lt 3 ]; then
     echo "The number of shards in the cluster is less than 3 after scaling in, please check." >&2
     return 1
+  fi
+
+  ## The drain rebalances these nodes to zero slots and then del-node resets them.
+  ## Selecting a node of another shard silently takes that shard out of the
+  ## cluster, so never drain more nodes than this shard has pods.
+  local selected_node_count=$((${#current_comp_primary_node[@]} + ${#current_comp_other_nodes[@]}))
+  if [ "$selected_node_count" -gt "$current_comp_pod_count" ]; then
+    echo "Selected $selected_node_count cluster nodes (${#current_comp_primary_node[@]} primary) to drain but shard $CURRENT_SHARD_COMPONENT_NAME has $current_comp_pod_count pods (primary: ${current_comp_primary_node[*]}; others: ${current_comp_other_nodes[*]}); refusing to scale in." >&2
+    return 1
+  fi
+  ## Fewer nodes, or no primary, is what a retry sees after an earlier attempt
+  ## deleted some of them, but it is also what a missed primary looks like, and
+  ## that one would leave its slots and keys to be lost with the shard. Only
+  ## delete what is left once the shard's own pods prove nothing still owns slots.
+  if [ "$selected_node_count" -ne "$current_comp_pod_count" ] || [ ${#current_comp_primary_node[@]} -eq 0 ]; then
+    echo "Selected $selected_node_count cluster nodes (${#current_comp_primary_node[@]} primary) of the $current_comp_pod_count pods of shard $CURRENT_SHARD_COMPONENT_NAME; resuming a partial scale-in only if the shard is already evacuated."
+    scale_in_resume_partial_drain "$available_node"
+    return $?
   fi
 
   # set the current shard component slot to 0 by rebalance command
