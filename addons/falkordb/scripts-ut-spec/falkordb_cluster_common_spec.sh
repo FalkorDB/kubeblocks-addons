@@ -162,6 +162,35 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "check_redis_server_ready()"
+    It "succeeds when redis-cli answers PONG"
+      redis-cli() {
+        echo "PONG"
+        return 0
+      }
+
+      When call check_redis_server_ready "172.0.0.1" "6379"
+      The status should be success
+    End
+
+    # a failed ping normally prints no PONG, which fails the output check alone;
+    # only a non-zero exit with PONG shows that redis-cli's own status is kept
+    It "returns 1 when redis-cli fails even though it printed PONG"
+      redis-cli() {
+        echo "PONG"
+        return 1
+      }
+      # in production this helper runs `set -x`, which succeeds
+      set_xtrace_when_ut_mode_false() {
+        return 0
+      }
+
+      When call check_redis_server_ready "172.0.0.1" "6379"
+      The status should be failure
+      The stderr should include "Failed to execute the check ready command"
+    End
+  End
+
   Describe "get_cluster_id()"
     It "gets cluster ID successfully"
       get_cluster_nodes_info() {
