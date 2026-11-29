@@ -115,6 +115,53 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "get_cluster_nodes_info()"
+    # the status used to be read after set_xtrace_when_ut_mode_false, so it was
+    # that helper's, which is 0 whatever redis-cli returned
+    It "returns the output when redis-cli succeeds"
+      redis-cli() {
+        echo "node1 172.0.0.1:6379@16379 myself,master - 0 1 1 connected 0-16383"
+        return 0
+      }
+
+      When call get_cluster_nodes_info "172.0.0.1" "6379"
+      The status should be success
+      The output should eq "node1 172.0.0.1:6379@16379 myself,master - 0 1 1 connected 0-16383"
+    End
+
+    It "returns 1 when redis-cli fails even though the xtrace helper succeeds"
+      redis-cli() {
+        return 1
+      }
+      # in production this helper runs `set -x`, which succeeds
+      set_xtrace_when_ut_mode_false() {
+        return 0
+      }
+
+      When call get_cluster_nodes_info "172.0.0.1" "6379"
+      The status should be failure
+      The output should eq ""
+      The stderr should include "Failed to execute the get cluster nodes info command"
+    End
+  End
+
+  Describe "get_cluster_info()"
+    It "returns 1 when redis-cli fails even though the xtrace helper succeeds"
+      redis-cli() {
+        return 1
+      }
+      # in production this helper runs `set -x`, which succeeds
+      set_xtrace_when_ut_mode_false() {
+        return 0
+      }
+
+      When call get_cluster_info "172.0.0.1" "6379"
+      The status should be failure
+      The output should eq ""
+      The stderr should include "Failed to execute the get cluster info command"
+    End
+  End
+
   Describe "get_cluster_id()"
     It "gets cluster ID successfully"
       get_cluster_nodes_info() {
