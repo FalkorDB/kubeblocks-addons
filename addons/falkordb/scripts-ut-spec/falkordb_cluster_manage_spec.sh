@@ -2531,27 +2531,81 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
         The output should not include "del-node called"
       End
 
-      It "refuses to drain when no node of the shard is selected"
+      # A retry after an earlier attempt deleted some of the shard's nodes. The
+      # view is what the available node lists; each pod reports its own id.
+      resume_view=""
+      get_cluster_nodes_info() {
+        printf '%s\n' "$resume_view"
+      }
+      get_cluster_id() {
+        case "$1" in
+          falkordb-shard-98x-0.*) echo "id-98x-0" ;;
+          falkordb-shard-98x-1.*) echo "id-98x-1" ;;
+          *) return 1 ;;
+        esac
+      }
+      get_pod_service_port_by_network_mode() {
+        echo "6379"
+      }
+      scale_in_shard_del_node() {
+        echo "del-node called for $2"
+        return 0
+      }
+
+      It "finishes when every node of the shard has already left"
         get_current_comp_nodes_for_scale_in() {
           current_comp_primary_node=()
           current_comp_other_nodes=()
         }
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x master - 0 1 1 connected 0-16383"
         When call scale_in_redis_cluster_shard
-        The status should be failure
-        The error should include "Selected 0 cluster nodes (0 primary) to drain but shard falkordb-shard-98x has 2 pods"
+        The status should be success
+        The output should include "falkordb-shard-98x-0 (id-98x-0) has already left the cluster"
+        The output should include "falkordb-shard-98x-1 (id-98x-1) has already left the cluster"
         The output should not include "rebalance called"
         The output should not include "del-node called"
       End
 
-      It "refuses to drain when the shard's primary is not selected"
+      It "deletes the slotless node an earlier attempt left behind"
         get_current_comp_nodes_for_scale_in() {
           current_comp_primary_node=()
-          current_comp_other_nodes=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379" "falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
+          current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
+        }
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x master - 0 1 1 connected 0-16383
+id-98x-1 10.0.0.9:6379@16379,falkordb-shard-98x-1.x slave id-98x-0 0 1 1 connected"
+        When call scale_in_redis_cluster_shard
+        The status should be success
+        The output should include "falkordb-shard-98x-0 (id-98x-0) has already left the cluster"
+        The output should include "del-node called for id-98x-1"
+        The output should not include "del-node called for id-98x-0"
+        The output should not include "rebalance called"
+      End
+
+      It "refuses when a node of the shard that was not selected still owns slots"
+        get_current_comp_nodes_for_scale_in() {
+          current_comp_primary_node=()
+          current_comp_other_nodes=()
+        }
+        resume_view="id-7hy-0 10.0.0.1:6379@16379,falkordb-shard-7hy-0.x master - 0 1 1 connected 0-12287
+id-98x-0 10.0.0.8:6379@16379,falkordb-shard-98x-0-unmatched.x master - 0 1 2 connected 12288-16383"
+        When call scale_in_redis_cluster_shard
+        The status should be failure
+        The error should include "falkordb-shard-98x-0 (id-98x-0) still owns or is moving slots"
+        The output should not include "rebalance called"
+        The output should not include "del-node called"
+      End
+
+      It "refuses when a pod of the shard cannot report its node id"
+        get_current_comp_nodes_for_scale_in() {
+          current_comp_primary_node=()
+          current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
+        }
+        get_cluster_id() {
+          return 1
         }
         When call scale_in_redis_cluster_shard
         The status should be failure
-        The error should include "Selected 2 cluster nodes (0 primary) to drain but shard falkordb-shard-98x has 2 pods"
-        The output should not include "rebalance called"
+        The error should include "Cannot read the node id of falkordb-shard-98x-0"
         The output should not include "del-node called"
       End
     End
