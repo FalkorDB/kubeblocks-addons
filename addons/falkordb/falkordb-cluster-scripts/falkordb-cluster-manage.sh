@@ -416,13 +416,18 @@ get_current_comp_nodes_for_scale_in() {
     local node_fqdn="$2"
     local node_role="$3"
 
-    ## Match the pod name exactly as "<component>-<ordinal>". Shard names differ
-    ## only in a short random suffix, so anything looser can pick up a shard that
-    ## is being kept: the regex `"$name"*` this replaces applied the `*` to the
-    ## last character only, so removing shard-w95 also drained and reset shard-w92.
+    ## Match the pod name exactly as KubeBlocks names this shard's pods:
+    ## "<component>-<ordinal>", or "<component>-<instance template>-<ordinal>"
+    ## when the shard uses instance templates. Shard names differ only in a short
+    ## random suffix, so anything looser can pick up a shard that is being kept:
+    ## the regex `"$name"*` this replaces applied the `*` to the last character
+    ## only, so removing shard-w95 also drained and reset shard-w92. A sibling
+    ## shard's name never starts with "<component>-", since every shard is named
+    ## "<cluster>-<sharding>-<suffix>" with a suffix of the same length.
+    ## Component names are DNS labels, so they carry no regex metacharacters.
     local node_pod_name="${node_fqdn%%.*}"
-    local node_pod_ordinal="${node_pod_name#"$CURRENT_SHARD_COMPONENT_NAME"-}"
-    if [[ -n "$CURRENT_SHARD_COMPONENT_NAME" && "$node_pod_ordinal" != "$node_pod_name" && "$node_pod_ordinal" =~ ^[0-9]+$ ]]; then
+    local node_pod_name_pattern="^${CURRENT_SHARD_COMPONENT_NAME}-([a-z0-9]([-a-z0-9]*[a-z0-9])?-)?[0-9]+\$"
+    if [[ -n "$CURRENT_SHARD_COMPONENT_NAME" && "$node_pod_name" =~ $node_pod_name_pattern ]]; then
       if [[ "$node_role" =~ "master" && ! "$node_role" =~ "fail" ]]; then
         current_comp_primary_node+=("$node_address")
       else
@@ -1477,12 +1482,14 @@ scale_in_redis_cluster_shard() {
     return 1
   fi
 
-  ## The drain rebalances these nodes to zero slots and then del-node resets them,
-  ## so selecting a node of another shard silently takes that shard out of the
-  ## cluster. Refuse rather than drain more nodes than this shard has pods.
+  ## The drain rebalances these nodes to zero slots and then del-node resets them.
+  ## Selecting a node of another shard silently takes that shard out of the
+  ## cluster; missing this shard's primary leaves its slots and keys to be lost
+  ## with the shard. Either way, refuse and let the action retry: the selection
+  ## must be exactly this shard's pods, with a primary among them.
   local selected_node_count=$((${#current_comp_primary_node[@]} + ${#current_comp_other_nodes[@]}))
-  if [ "$selected_node_count" -gt "$current_comp_pod_count" ]; then
-    echo "Selected $selected_node_count cluster nodes to drain but shard $CURRENT_SHARD_COMPONENT_NAME has only $current_comp_pod_count pods (primary: ${current_comp_primary_node[*]}; others: ${current_comp_other_nodes[*]}); refusing to scale in." >&2
+  if [ "$selected_node_count" -ne "$current_comp_pod_count" ] || [ ${#current_comp_primary_node[@]} -eq 0 ]; then
+    echo "Selected $selected_node_count cluster nodes (${#current_comp_primary_node[@]} primary) to drain but shard $CURRENT_SHARD_COMPONENT_NAME has $current_comp_pod_count pods (primary: ${current_comp_primary_node[*]}; others: ${current_comp_other_nodes[*]}); refusing to scale in." >&2
     return 1
   fi
 

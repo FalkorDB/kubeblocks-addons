@@ -504,6 +504,21 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
         The stdout should not include "falkordb-shard-w92-"
       End
 
+      It "selects instance-template pods of the shard being removed"
+        get_cluster_nodes_info() {
+          printf '%s\n' \
+            "a95 10.42.0.1:6379@16379,falkordb-shard-w95-hot-0.falkordb-shard-w95-headless.default.svc master - 0 1 1 connected 0-4095" \
+            "b95 10.42.0.2:6379@16379,falkordb-shard-w95-hot-tier-1.falkordb-shard-w95-headless.default.svc slave a95 0 1 1 connected" \
+            "a92 10.42.0.3:6379@16379,falkordb-shard-w92-hot-0.falkordb-shard-w92-headless.default.svc master - 0 1 2 connected 4096-8191" \
+            "alx 10.42.0.6:6379@16379,falkordb-shard-lnx-0.falkordb-shard-lnx-headless.default.svc myself,master - 0 1 4 connected 8192-16383"
+        }
+        When call get_current_comp_nodes_for_scale_in "falkordb-shard-lnx-0.falkordb-shard-lnx-headless.default.svc" "6379"
+        The status should be success
+        The variable current_comp_primary_node should equal "falkordb-shard-w95-hot-0.falkordb-shard-w95-headless.default.svc:6379"
+        The variable current_comp_other_nodes should equal "falkordb-shard-w95-hot-tier-1.falkordb-shard-w95-headless.default.svc:6379"
+        The stdout should not include "falkordb-shard-w92-"
+      End
+
       It "does not select a longer shard name when its own name is a prefix"
         CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-w9"
         When call get_current_comp_nodes_for_scale_in "falkordb-shard-lnx-0.falkordb-shard-lnx-headless.default.svc" "6379"
@@ -2511,7 +2526,31 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
       It "refuses to drain without rebalancing or deleting any node"
         When call scale_in_redis_cluster_shard
         The status should be failure
-        The error should include "Selected 3 cluster nodes to drain but shard falkordb-shard-98x has only 2 pods"
+        The error should include "Selected 3 cluster nodes (2 primary) to drain but shard falkordb-shard-98x has 2 pods"
+        The output should not include "rebalance called"
+        The output should not include "del-node called"
+      End
+
+      It "refuses to drain when no node of the shard is selected"
+        get_current_comp_nodes_for_scale_in() {
+          current_comp_primary_node=()
+          current_comp_other_nodes=()
+        }
+        When call scale_in_redis_cluster_shard
+        The status should be failure
+        The error should include "Selected 0 cluster nodes (0 primary) to drain but shard falkordb-shard-98x has 2 pods"
+        The output should not include "rebalance called"
+        The output should not include "del-node called"
+      End
+
+      It "refuses to drain when the shard's primary is not selected"
+        get_current_comp_nodes_for_scale_in() {
+          current_comp_primary_node=()
+          current_comp_other_nodes=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379" "falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
+        }
+        When call scale_in_redis_cluster_shard
+        The status should be failure
+        The error should include "Selected 2 cluster nodes (0 primary) to drain but shard falkordb-shard-98x has 2 pods"
         The output should not include "rebalance called"
         The output should not include "del-node called"
       End
