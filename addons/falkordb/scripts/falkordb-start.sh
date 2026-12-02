@@ -246,7 +246,9 @@ build_external_replicaof_config() {
       exit 1
       ;;
   esac
-  if ! [[ "$source_port" =~ ^[0-9]+$ ]]; then
+  # A port the follower can never connect to would leave it Running as a
+  # read-only replica of nothing, which looks like a healthy standby.
+  if ! [[ "$source_port" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$source_port))" -lt 1 ] || [ "$((10#$source_port))" -gt 65535 ]; then
     echo "Error: REPLICATION_SOURCE_PORT '$source_port' is not a port number. Exiting."
     exit 1
   fi
@@ -265,7 +267,8 @@ build_external_replicaof_config() {
 # masterauth in redis.conf win. This deployment's own replication account stays
 # in the ACL file for when it is promoted.
 build_replication_source_auth() {
-  if [ "$REPLICATION_MODE" != "follower" ] || is_empty "$REPLICATION_SOURCE_PASSWORD"; then
+  # Tracing is on here, so the check expands to "set" rather than the password.
+  if [ "$REPLICATION_MODE" != "follower" ] || [ -z "${REPLICATION_SOURCE_PASSWORD:+set}" ]; then
     return 0
   fi
   unset_xtrace_when_ut_mode_false

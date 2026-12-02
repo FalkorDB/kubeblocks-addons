@@ -181,8 +181,13 @@ spec:
               fdb_sentinel_relax_failover_cooldown "$NAMESPACE" fdb-src falkordb-sent fdb-src-falkordb
               old_primary="$(fdb_primary "$NAMESPACE" fdb-src falkordb)"
               fdb_kill_pod "$NAMESPACE" "$old_primary"
-              fdb_retry "the source's roles to settle after the failover" \
-                fdb_assert_role_counts "$NAMESPACE" fdb-src falkordb 1 1
+              # The old primary coming back as primary would pass the role
+              # counts without a failover, so another pod has to hold the role.
+              promoted() {
+                fdb_assert_role_counts "$NAMESPACE" fdb-src falkordb 1 1 || return 1
+                [ "$(fdb_primary "$NAMESPACE" fdb-src falkordb)" != "$old_primary" ]
+              }
+              fdb_retry "another source pod to be promoted" promoted
               new_primary="$(fdb_primary "$NAMESPACE" fdb-src falkordb)"
               fdb_retry "the new source primary to take writes" \
                 fdb_write_keys "$NAMESPACE" "$new_primary" e2e-follow-after 20

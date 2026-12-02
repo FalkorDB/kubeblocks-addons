@@ -330,6 +330,34 @@ Describe "FalkorDB Start Bash Script Tests"
       The stdout should include "is not a port number"
     End
 
+    It "fails source port 0, outside 1-65535"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="0"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a port number"
+    End
+
+    It "fails source port 65536, outside 1-65535"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="65536"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a port number"
+    End
+
+    It "takes the highest port"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="65535"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should include "source.example.com:65535"
+      The contents of file "$redis_real_conf" should include "replicaof source.example.com 65535"
+    End
+
     It "fails a mode it does not know"
       REPLICATION_MODE="primary"
       When run build_replicaof_config
@@ -359,6 +387,20 @@ Describe "FalkorDB Start Bash Script Tests"
       The stdout should include "as east-replicator"
       The stdout should not include "east-secret"
       The contents of file "$redis_real_conf" should include "masteruser east-replicator"
+      The contents of file "$redis_real_conf" should include "masterauth east-secret"
+    End
+
+    It "keeps the source password out of the trace"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      # what the helpers do outside unit tests
+      unset_xtrace_when_ut_mode_false() { set +x; }
+      set_xtrace_when_ut_mode_false() { set -x; }
+      traced() { set -x; build_replication_source_auth; set +x; }
+      When call traced
+      The status should be success
+      The stdout should include "as kbreplicator"
+      The stderr should not include "east-secret"
       The contents of file "$redis_real_conf" should include "masterauth east-secret"
     End
 
