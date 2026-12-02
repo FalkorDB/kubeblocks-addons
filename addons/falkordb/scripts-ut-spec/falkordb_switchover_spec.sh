@@ -61,6 +61,20 @@ Describe "FalkorDB Switchover Script Tests"
         The stderr should equal ""
       End
 
+      It "has nothing to switch over in a deployment that follows a primary outside it"
+        export SENTINEL_POD_FQDN_LIST="sentinel1,sentinel2"
+        export REDIS_POD_FQDN_LIST="redis1,redis2"
+        export REDIS_COMPONENT_NAME="redis"
+        # KubeBlocks calls it on the pod that holds the primary role
+        export KB_SWITCHOVER_ROLE="primary"
+        export COMPONENT_REPLICAS="2"
+        export REPLICATION_MODE="fenced"
+        When run check_environment_exist
+        The status should be success
+        The stdout should include "REPLICATION_MODE is fenced"
+        The stderr should equal ""
+      End
+
 #      It "should exit early when role is not primary"
 #        export SENTINEL_POD_FQDN_LIST="sentinel1,sentinel2"
 #        export REDIS_POD_FQDN_LIST="redis1,redis2"

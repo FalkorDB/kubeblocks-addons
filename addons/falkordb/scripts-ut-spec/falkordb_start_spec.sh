@@ -269,6 +269,174 @@ Describe "FalkorDB Start Bash Script Tests"
     End
   End
 
+  Describe "build_replicaof_config() with REPLICATION_MODE"
+    setup_external() {
+      echo "" > $redis_real_conf
+      unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST
+      init_or_get_primary_from_redis_sentinel() { echo "asked sentinel"; }
+    }
+    Before 'setup_external'
+
+    cleanup_external() {
+      unset REPLICATION_MODE REPLICATION_SOURCE_HOST REPLICATION_SOURCE_PORT
+    }
+    After 'cleanup_external'
+
+    It "follows the source and is never promoted, without asking sentinel for a primary"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="graph-falkordb-0.east.example.com"
+      REPLICATION_SOURCE_PORT="6380"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should not include "asked sentinel"
+      The stdout should include "starting as a replica of graph-falkordb-0.east.example.com:6380"
+      The contents of file "$redis_real_conf" should include "replicaof graph-falkordb-0.east.example.com 6380"
+      The contents of file "$redis_real_conf" should include "replica-priority 0"
+    End
+
+    It "takes the default port when the source has none"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should include "starting as a replica of source.example.com:6379"
+      The contents of file "$redis_real_conf" should include "replicaof source.example.com 6379"
+    End
+
+    It "fences the pod as a replica of a host that never resolves"
+      REPLICATION_MODE="fenced"
+      REPLICATION_SOURCE_HOST="ignored.example.com"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should not include "asked sentinel"
+      The contents of file "$redis_real_conf" should include "replicaof fenced.invalid $service_port"
+      The contents of file "$redis_real_conf" should include "replica-priority 0"
+      The contents of file "$redis_real_conf" should not include "ignored.example.com"
+    End
+
+    It "fails a follower with no source"
+      REPLICATION_MODE="follower"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "REPLICATION_SOURCE_HOST is not set"
+    End
+
+    It "fails a source port that is not a number"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="63 79"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a port number"
+    End
+
+    It "fails a mode it does not know"
+      REPLICATION_MODE="primary"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "unknown REPLICATION_MODE 'primary'"
+    End
+  End
+
+  Describe "build_replication_source_auth()"
+    setup_auth() {
+      echo "" > $redis_real_conf
+      REDIS_REPL_USER="kbreplicator"
+    }
+    Before 'setup_auth'
+
+    cleanup_auth() {
+      unset REPLICATION_MODE REPLICATION_SOURCE_USER REPLICATION_SOURCE_PASSWORD REDIS_REPL_USER
+    }
+    After 'cleanup_auth'
+
+    It "authenticates a follower with the source's account"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_USER="east-replicator"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      When call build_replication_source_auth
+      The status should be success
+      The stdout should include "as east-replicator"
+      The stdout should not include "east-secret"
+      The contents of file "$redis_real_conf" should include "masteruser east-replicator"
+      The contents of file "$redis_real_conf" should include "masterauth east-secret"
+    End
+
+    It "keeps this deployment's replication user when the source names none"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      When call build_replication_source_auth
+      The status should be success
+      The stdout should include "as kbreplicator"
+      The contents of file "$redis_real_conf" should include "masteruser kbreplicator"
+    End
+
+    It "writes nothing without a source password"
+      REPLICATION_MODE="follower"
+      When call build_replication_source_auth
+      The status should be success
+      The contents of file "$redis_real_conf" should not include "masterauth"
+    End
+
+    It "writes nothing for a fenced deployment"
+      REPLICATION_MODE="fenced"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      When call build_replication_source_auth
+      The status should be success
+      The contents of file "$redis_real_conf" should not include "masterauth"
+    End
+  End
+
+  Describe "remove_component_from_sentinels()"
+    setup_sentinels() {
+      SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+      SENTINEL_POD_FQDN_LIST="sent-0.example,sent-1.example,sent-2.example"
+      REDIS_COMPONENT_NAME="graph-falkordb"
+      timeout() { shift; "$@"; }
+    }
+    Before 'setup_sentinels'
+
+    cleanup_sentinels() {
+      unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST REDIS_COMPONENT_NAME CUSTOM_SENTINEL_MASTER_NAME SENTINEL_PASSWORD
+    }
+    After 'cleanup_sentinels'
+
+    It "asks every sentinel to forget the deployment and goes on past one that cannot be asked"
+      redis-cli() {
+        case "$*" in
+          *sent-0.example*) printf 'OK\r\n' ;;
+          *sent-1.example*) echo "ERR No such master with that name" ;;
+          *) echo "Could not connect to Redis at sent-2.example:26379: Connection refused" >&2; return 1 ;;
+        esac
+      }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should include "sentinel sent-0.example no longer monitors graph-falkordb."
+      The stdout should include "sentinel sent-1.example does not monitor graph-falkordb."
+      The stdout should include "Warning: could not make sentinel sent-2.example stop monitoring graph-falkordb: Could not connect"
+    End
+
+    It "uses the custom master name and passes the password outside the arguments"
+      CUSTOM_SENTINEL_MASTER_NAME="mymaster"
+      SENTINEL_PASSWORD="sentinel-secret"
+      SENTINEL_POD_FQDN_LIST="sent-0.example"
+      redis-cli() { echo "args=$* auth=$REDISCLI_AUTH"; }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should include "sentinel remove mymaster"
+      The stdout should include "auth=sentinel-secret"
+      The stdout should not include "-a sentinel-secret"
+    End
+
+    It "does nothing without sentinels"
+      unset SENTINEL_COMPONENT_NAME
+      redis-cli() { echo "called"; }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should eq ""
+    End
+  End
+
   Describe "parse_redis_announce_addr()"
     It "parses redis advertised service correctly when matching svc is found"
       export REDIS_ADVERTISED_PORT="redis-redis-redis-advertised-0:31000,redis-redis-redis-advertised-1:32000"

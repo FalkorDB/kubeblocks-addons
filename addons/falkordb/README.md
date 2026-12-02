@@ -1563,6 +1563,60 @@ spec:
       stop: false # set to `true` to stop all components
 ```
 
+#### Follow a primary outside the cluster
+
+A replication cluster can replicate from a primary it doesn't run, such as a
+FalkorDB in another Kubernetes cluster, as a warm standby. Set these on the
+FalkorDB component's `env`:
+
+| Variable | Meaning |
+| --- | --- |
+| `REPLICATION_MODE` | `follower` to replicate from the source, `fenced` to follow nothing. |
+| `REPLICATION_SOURCE_HOST` | The source primary's address, required for `follower`. Use an address that follows the primary, such as the source's primary Service behind external DNS, so a failover there doesn't strand the follower. |
+| `REPLICATION_SOURCE_PORT` | The source's port, `6379` by default. |
+| `REPLICATION_SOURCE_USER` | The source's replication user, `kbreplicator` for a source run by this addon. Defaults to this cluster's own. |
+| `REPLICATION_SOURCE_PASSWORD` | Its password, from a Secret (`secretKeyRef`). For a source run by this addon, it's the `password` of the source's `<cluster>-falkordb-account-default` Secret, copied over. Without it, the follower uses its own replication password. |
+
+```yaml
+# snippet of cluster.yaml
+  componentSpecs:
+    - name: falkordb
+      env:
+        - name: REPLICATION_MODE
+          value: follower
+        - name: REPLICATION_SOURCE_HOST
+          value: falkordb-primary.east.example.com
+        - name: REPLICATION_SOURCE_USER
+          value: kbreplicator
+        - name: REPLICATION_SOURCE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: east-falkordb-replication
+              key: password
+```
+
+In either mode:
+
+- every pod starts as a replica (of the source, or of `fenced.invalid`, which
+  never resolves) with `replica-priority 0`, so it serves reads, refuses
+  writes with `READONLY`, and can't be promoted;
+- the cluster's Sentinels stop monitoring it: each pod that starts asks them to
+  `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
+  a local primary;
+- the pod with the lowest ordinal holds the `primary` role, because KubeBlocks
+  needs one to finish provisioning. It's a replica like the others and takes
+  no writes. Switchover and registering to Sentinel do nothing.
+
+A fenced cluster keeps its data, so it is the state to put a former primary in
+before deciding what to do with it. Changing the mode or the source restarts
+the pods. Taking `REPLICATION_MODE` away, which makes the cluster pick a
+primary of its own again, isn't supported yet, nor is setting it on a cluster
+that has a primary: either needs a promote or demote step that hands the
+primary role and Sentinel's monitoring over. Sharded clusters don't support it.
+
+With TLS, the follower checks the source's certificate against its own CA, so
+both have to share one.
+
 ## Reference
 
 [^1]: Sentinel: <https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/>

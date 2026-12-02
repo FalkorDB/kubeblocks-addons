@@ -1,0 +1,248 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: follow-external-primary
+spec:
+  description: >-
+    Run a replication cluster that follows a primary outside it, the way a warm
+    standby in another Kubernetes cluster would, then fence it.
+
+    REPLICATION_MODE=follower makes every pod a replica of
+    REPLICATION_SOURCE_HOST, authenticated with the source's replication
+    account. No pod may take writes or be promoted, and the follower's own
+    Sentinels must stop monitoring it, because a Sentinel would otherwise point
+    the pods back at a local primary. KubeBlocks still needs a pod with the
+    primary role to run postProvision and report the cluster Running, so the
+    lowest ordinal holds that role without being writable.
+
+    The source here is another cluster in the same namespace, reached through
+    the Service that follows its primary, which is what the standby would use
+    across clusters behind external DNS. Failing the source over checks that
+    the follower keeps up through the Service. Switching the follower to
+    REPLICATION_MODE=fenced checks that it then keeps its data and still takes
+    no writes, with nothing to follow.
+  steps:
+    - name: create the source cluster
+      try:
+        - apply:
+            file: source.yaml
+        - assert:
+            file: assert-source-running.yaml
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-src
+            tail: 100
+
+    - name: create a follower of the source
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              fdb_retry "the source's roles to settle" \
+                fdb_assert_role_counts "$NAMESPACE" fdb-src falkordb 1 1
+              primary="$(fdb_primary "$NAMESPACE" fdb-src falkordb)"
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-follow 50
+
+              service="$(fdb_primary_service "$NAMESPACE" fdb-src falkordb)"
+              source_host="$service.$NAMESPACE.svc.cluster.local"
+              echo "$source_host" > "$(fdb_state_dir)/source_host"
+
+              # Across clusters the source's account Secret is copied over; here
+              # the follower reads it in place. The source's replication account
+              # is kbreplicator, with the default account's password.
+              cat <<EOF | kubectl apply -f -
+              apiVersion: apps.kubeblocks.io/v1
+              kind: Cluster
+              metadata:
+                name: fdb-fol
+                namespace: $NAMESPACE
+              spec:
+                terminationPolicy: WipeOut
+                clusterDef: falkordb
+                topology: replication
+                componentSpecs:
+                  - name: falkordb
+                    disableExporter: true
+                    replicas: 2
+                    env:
+                      - name: REPLICATION_MODE
+                        value: follower
+                      - name: REPLICATION_SOURCE_HOST
+                        value: $source_host
+                      - name: REPLICATION_SOURCE_PORT
+                        value: "6379"
+                      - name: REPLICATION_SOURCE_USER
+                        value: kbreplicator
+                      - name: REPLICATION_SOURCE_PASSWORD
+                        valueFrom:
+                          secretKeyRef:
+                            name: fdb-src-falkordb-account-default
+                            key: password
+                    resources:
+                      limits:
+                        cpu: '0.5'
+                        memory: 512Mi
+                      requests:
+                        cpu: 100m
+                        memory: 512Mi
+                    volumeClaimTemplates:
+                      - name: data
+                        spec:
+                          accessModes:
+                            - ReadWriteOnce
+                          resources:
+                            requests:
+                              storage: 1Gi
+                  - name: falkordb-sent
+                    replicas: 3
+                    resources:
+                      limits:
+                        cpu: '0.5'
+                        memory: 256Mi
+                      requests:
+                        cpu: 50m
+                        memory: 256Mi
+                    volumeClaimTemplates:
+                      - name: data
+                        spec:
+                          accessModes:
+                            - ReadWriteOnce
+                          resources:
+                            requests:
+                              storage: 1Gi
+              EOF
+        # Running is the point here: it needs postProvision to have run on a
+        # pod with the primary role, which a follower has no real one of.
+        - assert:
+            file: assert-follower-running.yaml
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol
+            tail: 100
+
+    - name: every follower pod replicates the source and takes no writes
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              source_host="$(cat "$(fdb_state_dir)/source_host")"
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_assert_role "$NAMESPACE" "$pod" slave
+                master_host="$(fdb_cli "$NAMESPACE" "$pod" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                if [ "$master_host" != "$source_host" ]; then
+                  fdb_fail "$pod replicates from '$master_host', expected $source_host"
+                  exit 1
+                fi
+                fdb_retry "$pod to finish its sync" fdb_assert_replication_up "$NAMESPACE" "$pod"
+                fdb_assert_config "$NAMESPACE" "$pod" replica-priority 0
+                fdb_retry "the source's keys on $pod" \
+                  fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50
+
+                reply="$(fdb_cli "$NAMESPACE" "$pod" SET e2e-follow-write x | tr -d '\r')"
+                case "$reply" in
+                  READONLY*) fdb_log "$pod refused a write: $reply" ;;
+                  *) fdb_fail "$pod answered a write with '$reply', expected READONLY"; exit 1 ;;
+                esac
+              done
+
+              # One pod holds the primary role for KubeBlocks; it is still a
+              # replica, as checked above.
+              holder="$(fdb_primary "$NAMESPACE" fdb-fol falkordb)"
+              if [ "$holder" != fdb-fol-falkordb-0 ]; then
+                fdb_fail "the primary role is on $holder, expected the lowest ordinal"
+                exit 1
+              fi
+
+              for sentinel in $(fdb_pods "$NAMESPACE" fdb-fol falkordb-sent); do
+                count="$(fdb_sentinel_master_count "$NAMESPACE" "$sentinel")" || exit 1
+                if [ "$count" -ne 0 ]; then
+                  fdb_fail "$sentinel monitors $count master(s), expected none"
+                  exit 1
+                fi
+              done
+              fdb_log "no sentinel of the follower monitors it"
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol
+            tail: 100
+
+    - name: the follower keeps up when the source fails over
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              fdb_sentinel_relax_failover_cooldown "$NAMESPACE" fdb-src falkordb-sent fdb-src-falkordb
+              old_primary="$(fdb_primary "$NAMESPACE" fdb-src falkordb)"
+              fdb_kill_pod "$NAMESPACE" "$old_primary"
+              fdb_retry "the source's roles to settle after the failover" \
+                fdb_assert_role_counts "$NAMESPACE" fdb-src falkordb 1 1
+              new_primary="$(fdb_primary "$NAMESPACE" fdb-src falkordb)"
+              fdb_retry "the new source primary to take writes" \
+                fdb_write_keys "$NAMESPACE" "$new_primary" e2e-follow-after 20
+
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_retry "$pod to follow the new source primary" \
+                  fdb_assert_replication_up "$NAMESPACE" "$pod"
+                fdb_retry "writes after the failover on $pod" \
+                  fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow-after 20
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50
+              done
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-src
+            tail: 200
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol
+            tail: 200
+
+    - name: a fenced follower keeps its data and takes no writes
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              # Leaves REPLICATION_MODE=fenced as the only replication setting;
+              # changing the env restarts the pods.
+              kubectl patch cluster -n "$NAMESPACE" fdb-fol --type=json -p \
+                '[{"op":"replace","path":"/spec/componentSpecs/0/env","value":[{"name":"REPLICATION_MODE","value":"fenced"}]}]'
+
+              fenced() {
+                local pod="$1" master_host
+                master_host="$(fdb_cli "$NAMESPACE" "$pod" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                [ "$master_host" = fenced.invalid ]
+              }
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_retry "$pod to restart fenced" fenced "$pod"
+              done
+              kubectl wait cluster -n "$NAMESPACE" fdb-fol \
+                --for=jsonpath='{.status.phase}'=Running --timeout=10m
+
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_assert_role "$NAMESPACE" "$pod" slave
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow-after 20
+                reply="$(fdb_cli "$NAMESPACE" "$pod" SET e2e-fenced-write x | tr -d '\r')"
+                case "$reply" in
+                  READONLY*) fdb_log "$pod refused a write while fenced" ;;
+                  *) fdb_fail "$pod answered a write with '$reply' while fenced"; exit 1 ;;
+                esac
+              done
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol
+            tail: 200
+      finally:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              fdb_clean_state_dir

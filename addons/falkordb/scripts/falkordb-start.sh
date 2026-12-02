@@ -42,6 +42,8 @@ sentinel_failover_wait_delay_ms=1000
 # that never answers holds a round up no longer than this.
 sentinel_query_timeout_ms=2000
 service_port=${SERVICE_PORT:-6379}
+# What a fenced pod replicates from: .invalid never resolves (RFC 6761).
+fenced_source_host="fenced.invalid"
 redis_server_process_name="redis-server"
 redis_server_launcher_pid=""
 pending_server_signal=""
@@ -191,6 +193,10 @@ build_redis_tls_config() {
 }
 
 build_replicaof_config() {
+  if ! is_empty "$REPLICATION_MODE"; then
+    build_external_replicaof_config
+    return
+  fi
   init_or_get_primary_from_redis_sentinel
   # Sentinel still names this pod while it fails it over after it went away:
   # starting as master then makes a second primary next to the replica Sentinel
@@ -205,6 +211,100 @@ build_replicaof_config() {
   else
     echo "replicaof $primary $primary_port" >> $redis_real_conf
   fi
+}
+
+# REPLICATION_MODE takes the choice of primary away from this deployment:
+#
+#   follower  every pod replicates from REPLICATION_SOURCE_HOST and
+#             REPLICATION_SOURCE_PORT, a primary outside the deployment (in
+#             another Kubernetes cluster, say).
+#   fenced    every pod is a replica of fenced_source_host, which never
+#             resolves, so the deployment keeps its data and serves reads but
+#             takes no writes until it is told whom to follow, or promoted.
+#
+# Either way no pod starts as primary, none can be promoted (replica-priority
+# 0), and this deployment's Sentinels stop monitoring it, since a Sentinel would
+# otherwise point its pods back at the primary it knew. Changing the mode or the
+# source restarts the pods, which then follow the new one.
+build_external_replicaof_config() {
+  local source_host source_port
+  case "$REPLICATION_MODE" in
+    follower)
+      if is_empty "$REPLICATION_SOURCE_HOST"; then
+        echo "Error: REPLICATION_MODE is follower but REPLICATION_SOURCE_HOST is not set. Exiting."
+        exit 1
+      fi
+      source_host="$REPLICATION_SOURCE_HOST"
+      source_port="${REPLICATION_SOURCE_PORT:-6379}"
+      ;;
+    fenced)
+      source_host="$fenced_source_host"
+      source_port="$service_port"
+      ;;
+    *)
+      echo "Error: unknown REPLICATION_MODE '$REPLICATION_MODE', expected follower or fenced. Exiting."
+      exit 1
+      ;;
+  esac
+  if ! [[ "$source_port" =~ ^[0-9]+$ ]]; then
+    echo "Error: REPLICATION_SOURCE_PORT '$source_port' is not a port number. Exiting."
+    exit 1
+  fi
+  remove_component_from_sentinels
+  echo "REPLICATION_MODE is $REPLICATION_MODE, starting as a replica of $source_host:$source_port."
+  {
+    echo "replicaof $source_host $source_port"
+    echo "replica-priority 0"
+  } >> $redis_real_conf
+}
+
+# A follower authenticates to its source with the source's replication account,
+# which REPLICATION_SOURCE_USER and REPLICATION_SOURCE_PASSWORD name; without
+# them it uses this deployment's own, which only works when both deployments
+# share it. Appended after build_redis_default_accounts: the last masteruser and
+# masterauth in redis.conf win. This deployment's own replication account stays
+# in the ACL file for when it is promoted.
+build_replication_source_auth() {
+  if [ "$REPLICATION_MODE" != "follower" ] || is_empty "$REPLICATION_SOURCE_PASSWORD"; then
+    return 0
+  fi
+  unset_xtrace_when_ut_mode_false
+  {
+    echo "masteruser ${REPLICATION_SOURCE_USER:-$REDIS_REPL_USER}"
+    echo "masterauth $REPLICATION_SOURCE_PASSWORD"
+  } >> $redis_real_conf
+  set_xtrace_when_ut_mode_false
+  echo "authenticating to the replication source as ${REPLICATION_SOURCE_USER:-$REDIS_REPL_USER}."
+}
+
+# Makes every Sentinel forget this deployment. It is best effort: a Sentinel
+# that cannot be asked now is reported and the pod starts anyway, because with
+# replica-priority 0 no pod can be promoted; a Sentinel that comes back still
+# monitoring is made to forget it by the next pod that starts.
+remove_component_from_sentinels() {
+  if is_empty "$SENTINEL_COMPONENT_NAME" || is_empty "$SENTINEL_POD_FQDN_LIST"; then
+    return 0
+  fi
+  local master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
+  local sentinel_port="${SENTINEL_SERVICE_PORT:-26379}"
+  local sentinel output
+  for sentinel in $(split "$SENTINEL_POD_FQDN_LIST" ","); do
+    unset_xtrace_when_ut_mode_false
+    # REDISCLI_AUTH keeps the password out of the process arguments; an empty
+    # one would still send AUTH "", which a password-less sentinel rejects.
+    if is_empty "$SENTINEL_PASSWORD"; then
+      output=$(timeout 5 redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1)
+    else
+      output=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 5 redis-cli $REDIS_CLI_TLS_CMD --no-auth-warning -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1)
+    fi
+    set_xtrace_when_ut_mode_false
+    output=${output//$'\r'/}
+    case "$output" in
+      OK) echo "sentinel $sentinel no longer monitors $master_name." ;;
+      *"No such master"*) echo "sentinel $sentinel does not monitor $master_name." ;;
+      *) echo "Warning: could not make sentinel $sentinel stop monitoring $master_name: ${output:-no reply}" ;;
+    esac
+  done
 }
 
 # Prints the flags (such as "master,s_down,o_down") the sentinel holds for the
@@ -967,6 +1067,7 @@ build_redis_conf() {
   build_replicaof_config
   rebuild_redis_acl_file
   build_redis_default_accounts
+  build_replication_source_auth
   add_extra_falkordb_user_account
 }
 
