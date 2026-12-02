@@ -67,6 +67,29 @@ Describe "FalkorDB Reload Parameter Script Tests"
       The contents of file "$redis_cli_log" should not include "CONFIG SET"
     End
 
+    It "refuses the slave-read-only alias, in any case"
+      REPLICATION_MODE="follower"
+      When call reload_redis_parameter "Slave-Read-Only" "NO"
+      The status should be failure
+      The stderr should include "Slave-Read-Only stays yes"
+      The contents of file "$redis_cli_log" should not include "CONFIG SET"
+    End
+
+    It "refuses the slave-priority alias"
+      REPLICATION_MODE="fenced"
+      When call reload_redis_parameter "slave-priority" "1"
+      The status should be failure
+      The stderr should include "slave-priority stays 0"
+      The contents of file "$redis_cli_log" should not include "CONFIG SET"
+    End
+
+    It "takes the kept values however they are written"
+      REPLICATION_MODE="follower"
+      When call reload_redis_parameter "SLAVE-PRIORITY" "00"
+      The status should be success
+      The stdout should include "applied successfully"
+    End
+
     It "still applies the values the mode keeps, and other parameters"
       REPLICATION_MODE="follower"
       When call reload_redis_parameter "replica-read-only" "yes"

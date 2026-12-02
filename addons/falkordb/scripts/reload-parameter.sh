@@ -56,14 +56,24 @@ apply_redis_parameter() {
 
   # A follower or fenced deployment (see falkordb-start.sh) starts its pods
   # read-only and unpromotable; a reconfigure must not undo that at runtime.
+  # Redis matches names and yes/no case-insensitively and still takes the
+  # slave-* aliases, so those are matched too.
   if [ -n "${REPLICATION_MODE:-}" ]; then
-    case "${paramName}=${paramValue}" in
-      replica-read-only=yes | replica-priority=0) ;;
-      replica-read-only=* | replica-priority=*)
-        echo "Error: ${paramName} stays $( [ "$paramName" = replica-priority ] && echo 0 || echo yes ) while REPLICATION_MODE is ${REPLICATION_MODE}, it was not applied" >&2
-        return 1
-        ;;
+    local kept=""
+    case "$(printf '%s' "${paramName}" | tr '[:upper:]' '[:lower:]')" in
+      replica-read-only | slave-read-only) kept="yes" ;;
+      replica-priority | slave-priority) kept="0" ;;
     esac
+    if [ -n "$kept" ]; then
+      local value
+      value=$(printf '%s' "${paramValue}" | tr '[:upper:]' '[:lower:]')
+      # leading zeros still parse as 0
+      [[ "$value" =~ ^0+$ ]] && value="0"
+      if [ "$value" != "$kept" ]; then
+        echo "Error: ${paramName} stays ${kept} while REPLICATION_MODE is ${REPLICATION_MODE}, it was not applied" >&2
+        return 1
+      fi
+    fi
   fi
 
   output=$(run_redis_command "CONFIG SET ${paramName} $(quote_redis_value "${paramValue}")") || true
