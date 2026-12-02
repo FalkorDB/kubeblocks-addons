@@ -47,6 +47,40 @@ Describe "FalkorDB Reload Parameter Script Tests"
     esac
   End
 
+  Describe "reload_redis_parameter() with REPLICATION_MODE"
+    cleanup_mode() { unset REPLICATION_MODE; }
+    After 'cleanup_mode'
+
+    It "refuses to make a follower's replicas writable"
+      REPLICATION_MODE="follower"
+      When call reload_redis_parameter "replica-read-only" "no"
+      The status should be failure
+      The stderr should include "replica-read-only stays yes while REPLICATION_MODE is follower"
+      The contents of file "$redis_cli_log" should not include "CONFIG SET"
+    End
+
+    It "refuses to make a fenced replica promotable"
+      REPLICATION_MODE="fenced"
+      When call reload_redis_parameter "replica-priority" "100"
+      The status should be failure
+      The stderr should include "replica-priority stays 0 while REPLICATION_MODE is fenced"
+      The contents of file "$redis_cli_log" should not include "CONFIG SET"
+    End
+
+    It "still applies the values the mode keeps, and other parameters"
+      REPLICATION_MODE="follower"
+      When call reload_redis_parameter "replica-read-only" "yes"
+      The status should be success
+      The stdout should include "Parameter replica-read-only applied successfully"
+    End
+
+    It "lets a deployment without the mode change them"
+      When call reload_redis_parameter "replica-read-only" "no"
+      The status should be success
+      The stdout should include "applied successfully"
+    End
+  End
+
   Describe "reload_redis_parameter()"
     It "sends a multi token value as a single quoted argument"
       When call reload_redis_parameter "falkordbe.ldap_default_acl_rules" "on resetpass"

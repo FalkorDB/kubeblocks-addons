@@ -54,6 +54,18 @@ apply_redis_parameter() {
     paramValue=""
   fi
 
+  # A follower or fenced deployment (see falkordb-start.sh) starts its pods
+  # read-only and unpromotable; a reconfigure must not undo that at runtime.
+  if [ -n "${REPLICATION_MODE:-}" ]; then
+    case "${paramName}=${paramValue}" in
+      replica-read-only=yes | replica-priority=0) ;;
+      replica-read-only=* | replica-priority=*)
+        echo "Error: ${paramName} stays $( [ "$paramName" = replica-priority ] && echo 0 || echo yes ) while REPLICATION_MODE is ${REPLICATION_MODE}, it was not applied" >&2
+        return 1
+        ;;
+    esac
+  fi
+
   output=$(run_redis_command "CONFIG SET ${paramName} $(quote_redis_value "${paramValue}")") || true
   reply=$(last_reply_line "$output")
   if [ "$reply" != "OK" ]; then

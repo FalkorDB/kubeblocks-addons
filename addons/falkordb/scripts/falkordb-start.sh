@@ -257,6 +257,8 @@ build_external_replicaof_config() {
   {
     echo "replicaof $source_host $source_port"
     echo "replica-priority 0"
+    # replica-read-only is configurable, and the template is included above.
+    echo "replica-read-only yes"
   } >> $redis_real_conf
 }
 

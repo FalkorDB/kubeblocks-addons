@@ -140,6 +140,7 @@ spec:
                 fi
                 fdb_retry "$pod to finish its sync" fdb_assert_replication_up "$NAMESPACE" "$pod"
                 fdb_assert_config "$NAMESPACE" "$pod" replica-priority 0
+                fdb_assert_config "$NAMESPACE" "$pod" replica-read-only yes
                 fdb_retry "the source's keys on $pod" \
                   fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50
 
@@ -184,8 +185,11 @@ spec:
               # The old primary coming back as primary would pass the role
               # counts without a failover, so another pod has to hold the role.
               promoted() {
+                local candidate
                 fdb_assert_role_counts "$NAMESPACE" fdb-src falkordb 1 1 || return 1
-                [ "$(fdb_primary "$NAMESPACE" fdb-src falkordb)" != "$old_primary" ]
+                # A failed lookup prints no name, which differs from any.
+                candidate="$(fdb_primary "$NAMESPACE" fdb-src falkordb)" || return 1
+                [ -n "$candidate" ] && [ "$candidate" != "$old_primary" ]
               }
               fdb_retry "another source pod to be promoted" promoted
               new_primary="$(fdb_primary "$NAMESPACE" fdb-src falkordb)"
