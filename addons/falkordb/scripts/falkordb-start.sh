@@ -256,6 +256,11 @@ build_external_replicaof_config() {
   esac
   # A port the follower can never connect to would leave it Running as a
   # read-only replica of nothing, which looks like a healthy standby.
+  # The host goes into redis.conf as is, so it may only be a name or an address.
+  if ! [[ "$source_host" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    echo "Error: REPLICATION_SOURCE_HOST '$source_host' is not a host name or address. Exiting."
+    exit 1
+  fi
   if ! [[ "$source_port" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$source_port))" -lt 1 ] || [ "$((10#$source_port))" -gt 65535 ]; then
     echo "Error: REPLICATION_SOURCE_PORT '$source_port' is not a port number. Exiting."
     exit 1
@@ -276,15 +281,28 @@ build_external_replicaof_config() {
 # share it. Appended after build_redis_default_accounts: the last masteruser and
 # masterauth in redis.conf win. This deployment's own replication account stays
 # in the ACL file for when it is promoted.
+# Prints the value as a double-quoted redis.conf argument, escaped the way
+# redis reads one back.
+redis_conf_quote() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  printf '"%s"' "$value"
+}
+
 build_replication_source_auth() {
   # Tracing is on here, so the check expands to "set" rather than the password.
   if [ "$REPLICATION_MODE" != "follower" ] || [ -z "${REPLICATION_SOURCE_PASSWORD:+set}" ]; then
     return 0
   fi
+  # The account comes from a Secret copied from another cluster, so it is
+  # quoted: a space would split it and a newline would start a directive.
   unset_xtrace_when_ut_mode_false
   {
-    echo "masteruser ${REPLICATION_SOURCE_USER:-$REDIS_REPL_USER}"
-    echo "masterauth $REPLICATION_SOURCE_PASSWORD"
+    echo "masteruser $(redis_conf_quote "${REPLICATION_SOURCE_USER:-$REDIS_REPL_USER}")"
+    echo "masterauth $(redis_conf_quote "$REPLICATION_SOURCE_PASSWORD")"
   } >> $redis_real_conf
   set_xtrace_when_ut_mode_false
   echo "authenticating to the replication source as ${REPLICATION_SOURCE_USER:-$REDIS_REPL_USER}."

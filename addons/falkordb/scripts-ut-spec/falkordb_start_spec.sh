@@ -383,6 +383,14 @@ Describe "FalkorDB Start Bash Script Tests"
       The contents of file "$redis_real_conf" should include "replicaof source.example.com 65535"
     End
 
+    It "fails a source host that is not a name or an address"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST=$'source.example.com\nreplicaof evil'
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a host name or address"
+    End
+
     It "fails a mode it does not know"
       REPLICATION_MODE="primary"
       When run build_replicaof_config
@@ -411,8 +419,8 @@ Describe "FalkorDB Start Bash Script Tests"
       The status should be success
       The stdout should include "as east-replicator"
       The stdout should not include "east-secret"
-      The contents of file "$redis_real_conf" should include "masteruser east-replicator"
-      The contents of file "$redis_real_conf" should include "masterauth east-secret"
+      The contents of file "$redis_real_conf" should include 'masteruser "east-replicator"'
+      The contents of file "$redis_real_conf" should include 'masterauth "east-secret"'
     End
 
     It "keeps the source password out of the trace"
@@ -426,7 +434,19 @@ Describe "FalkorDB Start Bash Script Tests"
       The status should be success
       The stdout should include "as kbreplicator"
       The stderr should not include "east-secret"
-      The contents of file "$redis_real_conf" should include "masterauth east-secret"
+      The contents of file "$redis_real_conf" should include 'masterauth "east-secret"'
+    End
+
+    It "quotes a password redis.conf would otherwise split or end"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_PASSWORD=$'a b"c\\d\nreplicaof evil 1'
+      # a directive of its own would start a line
+      directive_lines() { grep -c '^replicaof' "$redis_real_conf" || true; }
+      When call build_replication_source_auth
+      The status should be success
+      The stdout should include "as kbreplicator"
+      The contents of file "$redis_real_conf" should include 'masterauth "a b\"c\\d\nreplicaof evil 1"'
+      The result of function directive_lines should eq 0
     End
 
     It "keeps this deployment's replication user when the source names none"
@@ -435,7 +455,7 @@ Describe "FalkorDB Start Bash Script Tests"
       When call build_replication_source_auth
       The status should be success
       The stdout should include "as kbreplicator"
-      The contents of file "$redis_real_conf" should include "masteruser kbreplicator"
+      The contents of file "$redis_real_conf" should include 'masteruser "kbreplicator"'
     End
 
     It "writes nothing without a source password"
