@@ -297,10 +297,12 @@ remove_component_from_sentinels() {
     unset_xtrace_when_ut_mode_false
     # REDISCLI_AUTH keeps the password out of the process arguments; an empty
     # one would still send AUTH "", which a password-less sentinel rejects.
+    # `|| true`: a sentinel that cannot be reached must not end the start
+    # under `set -e`; its reply is reported below instead.
     if is_empty "$SENTINEL_PASSWORD"; then
-      output=$(timeout 5 redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1)
+      output=$(timeout 5 redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
     else
-      output=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 5 redis-cli $REDIS_CLI_TLS_CMD --no-auth-warning -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1)
+      output=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 5 redis-cli $REDIS_CLI_TLS_CMD --no-auth-warning -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
     fi
     set_xtrace_when_ut_mode_false
     output=${output//$'\r'/}

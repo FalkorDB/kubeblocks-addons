@@ -460,6 +460,15 @@ Describe "FalkorDB Start Bash Script Tests"
       The stdout should include "Warning: could not make sentinel sent-2.example stop monitoring graph-falkordb: Could not connect"
     End
 
+    It "keeps going under set -e when a sentinel cannot be reached"
+      redis-cli() { echo "Could not connect to Redis at sent:26379: Connection refused" >&2; return 1; }
+      strict() { set -e; remove_component_from_sentinels; echo "still starting"; }
+      When run strict
+      The status should be success
+      The stdout should include "Warning: could not make sentinel sent-2.example stop monitoring"
+      The stdout should include "still starting"
+    End
+
     It "uses the custom master name and passes the password outside the arguments"
       CUSTOM_SENTINEL_MASTER_NAME="mymaster"
       SENTINEL_PASSWORD="sentinel-secret"
