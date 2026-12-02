@@ -316,6 +316,8 @@ Describe "FalkorDB Start Bash Script Tests"
       The contents of file "$redis_real_conf" should include "replicaof graph-falkordb-0.east.example.com 6380"
       The contents of file "$redis_real_conf" should include "replica-priority 0"
       The contents of file "$redis_real_conf" should include "replica-read-only yes"
+      The contents of file "$redis_real_conf" should include 'rename-command SLAVEOF ""'
+      The contents of file "$redis_real_conf" should include 'rename-command REPLICAOF ""'
     End
 
     It "takes the default port when the source has none"
@@ -336,6 +338,8 @@ Describe "FalkorDB Start Bash Script Tests"
       The contents of file "$redis_real_conf" should include "replicaof fenced.invalid $service_port"
       The contents of file "$redis_real_conf" should include "replica-priority 0"
       The contents of file "$redis_real_conf" should include "replica-read-only yes"
+      The contents of file "$redis_real_conf" should include 'rename-command SLAVEOF ""'
+      The contents of file "$redis_real_conf" should include 'rename-command REPLICAOF ""'
       The contents of file "$redis_real_conf" should not include "ignored.example.com"
     End
 

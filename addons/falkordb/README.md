@@ -1603,8 +1603,8 @@ In either mode:
   reconfigure that would change either is refused;
 - the cluster's Sentinels stop monitoring it: each pod that starts asks them to
   `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
-  a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a
-  Sentinel that couldn't be asked can't redirect a pod either;
+  a local primary. `SLAVEOF` and `REPLICAOF` are also disabled on each pod, so
+  neither a Sentinel that couldn't be asked nor a client can redirect it;
 - the pod with the lowest ordinal holds the `primary` role, because KubeBlocks
   needs one to finish provisioning. It's a replica like the others and takes
   no writes. Switchover and registering to Sentinel do nothing.

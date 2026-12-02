@@ -272,6 +272,11 @@ build_external_replicaof_config() {
     echo "replica-priority 0"
     # replica-read-only is configurable, and the template is included above.
     echo "replica-read-only yes"
+    # Nothing may point the pod elsewhere: not a Sentinel that still monitors
+    # this deployment, whatever account it uses, nor a client. The source only
+    # changes through REPLICATION_MODE and its variables, which restart the pod.
+    echo 'rename-command SLAVEOF ""'
+    echo 'rename-command REPLICAOF ""'
   } >> $redis_real_conf
 }
 
