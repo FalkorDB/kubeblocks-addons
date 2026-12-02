@@ -83,11 +83,12 @@ Describe "FalkorDB Reload Parameter Script Tests"
       The contents of file "$redis_cli_log" should not include "CONFIG SET"
     End
 
-    It "takes the kept values however they are written"
+    It "takes the kept value through an alias in any case"
       REPLICATION_MODE="follower"
-      When call reload_redis_parameter "SLAVE-PRIORITY" "00"
+      When call reload_redis_parameter "SLAVE-PRIORITY" "0"
       The status should be success
       The stdout should include "applied successfully"
+      The contents of file "$redis_cli_log" should include 'CONFIG SET SLAVE-PRIORITY "0"'
     End
 
     It "still applies the values the mode keeps, and other parameters"

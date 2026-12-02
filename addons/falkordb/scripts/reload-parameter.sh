@@ -67,8 +67,6 @@ apply_redis_parameter() {
     if [ -n "$kept" ]; then
       local value
       value=$(printf '%s' "${paramValue}" | tr '[:upper:]' '[:lower:]')
-      # leading zeros still parse as 0
-      [[ "$value" =~ ^0+$ ]] && value="0"
       if [ "$value" != "$kept" ]; then
         echo "Error: ${paramName} stays ${kept} while REPLICATION_MODE is ${REPLICATION_MODE}, it was not applied" >&2
         return 1
