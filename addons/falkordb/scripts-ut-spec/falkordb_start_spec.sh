@@ -117,6 +117,29 @@ Describe "FalkorDB Start Bash Script Tests"
       End
     End
 
+    Context 'when REPLICATION_MODE is set'
+      setup() {
+        echo "" > $redis_real_conf
+        echo "" > $redis_acl_file
+        export REDIS_SENTINEL_PASSWORD="sentinel_password"
+        export REPLICATION_MODE="follower"
+      }
+      Before 'setup'
+
+      un_setup() {
+        unset REDIS_SENTINEL_PASSWORD REPLICATION_MODE
+      }
+      After 'un_setup'
+
+      It "leaves Sentinel no way to point the pod at another primary"
+        When call build_redis_default_accounts
+        The status should be success
+        The stdout should include "build default accounts succeeded!"
+        The contents of file "$redis_acl_file" should include "user $REDIS_SENTINEL_USER on allchannels +multi +ping +exec"
+        The contents of file "$redis_acl_file" should not include "+slaveof"
+      End
+    End
+
     Context 'when default password environment variables exist'
       setup() {
         echo "" > $redis_real_conf
@@ -441,7 +464,7 @@ Describe "FalkorDB Start Bash Script Tests"
     Before 'setup_sentinels'
 
     cleanup_sentinels() {
-      unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST REDIS_COMPONENT_NAME CUSTOM_SENTINEL_MASTER_NAME SENTINEL_PASSWORD
+      unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST REDIS_COMPONENT_NAME CUSTOM_SENTINEL_MASTER_NAME SENTINEL_PASSWORD SENTINEL_USER
     }
     After 'cleanup_sentinels'
 
@@ -473,9 +496,11 @@ Describe "FalkorDB Start Bash Script Tests"
       CUSTOM_SENTINEL_MASTER_NAME="mymaster"
       SENTINEL_PASSWORD="sentinel-secret"
       SENTINEL_POD_FQDN_LIST="sent-0.example"
+      SENTINEL_USER="sentinel-admin"
       redis-cli() { echo "args=$* auth=$REDISCLI_AUTH"; }
       When call remove_component_from_sentinels
       The status should be success
+      The stdout should include "--user sentinel-admin"
       The stdout should include "sentinel remove mymaster"
       The stdout should include "auth=sentinel-secret"
       The stdout should not include "-a sentinel-secret"

@@ -141,6 +141,11 @@ spec:
                 fdb_retry "$pod to finish its sync" fdb_assert_replication_up "$NAMESPACE" "$pod"
                 fdb_assert_config "$NAMESPACE" "$pod" replica-priority 0
                 fdb_assert_config "$NAMESPACE" "$pod" replica-read-only yes
+                # A Sentinel that still monitors the follower can't redirect it.
+                if fdb_cli "$NAMESPACE" "$pod" ACL GETUSER kbreplicator-sentinel | tr -d '\r' | grep -q slaveof; then
+                  fdb_fail "$pod still lets sentinel run SLAVEOF"
+                  exit 1
+                fi
                 fdb_retry "the source's keys on $pod" \
                   fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50
 

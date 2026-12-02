@@ -103,7 +103,15 @@ build_redis_default_accounts() {
     echo "user $REDIS_REPL_USER on +psync +replconf +ping >$REDIS_REPL_PASSWORD" >> $redis_acl_file
   fi
   if ! is_empty "$REDIS_SENTINEL_PASSWORD"; then
-    echo "user $REDIS_SENTINEL_USER on allchannels +multi +slaveof +ping +exec +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill >$REDIS_SENTINEL_PASSWORD" >> $redis_acl_file
+    # With REPLICATION_MODE set, Sentinel loses +slaveof here: a Sentinel that
+    # could not be made to forget this deployment (see
+    # remove_component_from_sentinels) can then never point a pod back at a
+    # primary of its own.
+    local sentinel_slaveof="+slaveof "
+    if ! is_empty "$REPLICATION_MODE"; then
+      sentinel_slaveof=""
+    fi
+    echo "user $REDIS_SENTINEL_USER on allchannels +multi ${sentinel_slaveof}+ping +exec +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill >$REDIS_SENTINEL_PASSWORD" >> $redis_acl_file
   fi
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     echo "protected-mode yes" >> $redis_real_conf
@@ -283,9 +291,10 @@ build_replication_source_auth() {
 }
 
 # Makes every Sentinel forget this deployment. It is best effort: a Sentinel
-# that cannot be asked now is reported and the pod starts anyway, because with
-# replica-priority 0 no pod can be promoted; a Sentinel that comes back still
-# monitoring is made to forget it by the next pod that starts.
+# that cannot be asked now is reported and the pod starts anyway. It can't
+# promote a pod (replica-priority 0) nor point one at another primary (its
+# account here has no +slaveof, see build_redis_default_accounts), and the next
+# pod that starts asks it again.
 remove_component_from_sentinels() {
   if is_empty "$SENTINEL_COMPONENT_NAME" || is_empty "$SENTINEL_POD_FQDN_LIST"; then
     return 0
@@ -302,7 +311,7 @@ remove_component_from_sentinels() {
     if is_empty "$SENTINEL_PASSWORD"; then
       output=$(timeout 5 redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
     else
-      output=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 5 redis-cli $REDIS_CLI_TLS_CMD --no-auth-warning -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
+      output=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 5 redis-cli $REDIS_CLI_TLS_CMD --user "${SENTINEL_USER:-default}" --no-auth-warning -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
     fi
     set_xtrace_when_ut_mode_false
     output=${output//$'\r'/}
