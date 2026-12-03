@@ -70,14 +70,21 @@ promote_cli_ok() {
 
 # Reads every pod's role and offset into pod_role/pod_offset, keyed by FQDN,
 # and lists the pods that don't answer in unreachable_pods.
+# A pod that answers with an error, such as NOAUTH or LOADING, may well be a
+# master: the promotion fails rather than leave it out.
 read_pod_states() {
   declare -gA pod_role pod_offset
   unreachable_pods=""
-  local fqdn info role
+  local fqdn info role first
   for fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
-    info=$(promote_cli "$fqdn" INFO replication 2>/dev/null) || info=""
+    info=$(promote_cli "$fqdn" INFO replication 2>&1) || true
     role=$(info_field "$info" role)
     if is_empty "$role"; then
+      first=$(printf '%s\n' "$info" | tr -d '\r' | head -n 1)
+      if [[ "$first" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
+        echo "Error: $fqdn answered '$first', so its role is unknown; it may be a master. Fix it and run the promotion again." >&2
+        return 1
+      fi
       echo "pod $fqdn doesn't answer, leaving it out."
       unreachable_pods="${unreachable_pods:+$unreachable_pods }$fqdn"
       continue
@@ -141,7 +148,7 @@ promote() {
     return 1
   fi
 
-  read_pod_states
+  read_pod_states || return 1
   if [ -z "${pod_role[$target_fqdn]:-}" ]; then
     echo "Error: $target_fqdn, the pod to promote, doesn't answer." >&2
     return 1
@@ -155,10 +162,48 @@ promote() {
   done
 
   # A cluster without a password keeps REPLICAOF away from the default user
-  # while REPLICATION_MODE is set (see build_redis_default_accounts).
+  # while REPLICATION_MODE is set (see build_redis_default_accounts), and a
+  # Sentinel connects as that user: the grant is taken back if anything after
+  # it fails, so the cluster stays fenced.
+  granted_pods=""
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
     for fqdn in "${!pod_role[@]}"; do
-      promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || return 1
+      promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || { revoke_grants; return 1; }
+      granted_pods="${granted_pods:+$granted_pods }$fqdn"
+    done
+  fi
+  if ! promote_target; then
+    revoke_grants
+    return 1
+  fi
+  if ! is_empty "$unreachable_pods"; then
+    echo "Warning: $unreachable_pods didn't answer; each follows $primary_host once REPLICATION_MODE is taken away and it restarts."
+  fi
+  echo "promoted $CURRENT_POD_NAME. Take REPLICATION_MODE away next."
+}
+
+revoke_grants() {
+  local fqdn
+  for fqdn in $granted_pods; do
+    promote_cli_ok "$fqdn" ACL SETUSER default -slaveof -replicaof ||
+      echo "Warning: couldn't take REPLICAOF back from the default user on $fqdn; run ACL SETUSER default -slaveof -replicaof there." >&2
+  done
+}
+
+# Everything after the checks and the ACL grant; fails without cleaning up.
+promote_target() {
+  local fqdn
+  if [ "${pod_role[$target_fqdn]}" = "master" ]; then
+    # A run that promoted this pod already: every other pod follows it, so
+    # none is ahead. One that is ahead received the old source's stream past
+    # this pod, which was promoted by hand behind it; pointing it here would
+    # drop that, and this pod's own writes can't be merged into it.
+    for fqdn in "${!pod_role[@]}"; do
+      if [ "$fqdn" != "$target_fqdn" ] && [ -n "${pod_offset[$fqdn]}" ] && [ -n "${pod_offset[$target_fqdn]}" ] &&
+        [ "${pod_offset[$fqdn]}" -gt "${pod_offset[$target_fqdn]}" ]; then
+        echo "Error: $target_fqdn already runs as master but $fqdn is ahead of it (offset ${pod_offset[$fqdn]} against ${pod_offset[$target_fqdn]}). Choose which to keep by hand: REPLICAOF on the pod whose data goes." >&2
+        return 1
+      fi
     done
   fi
 
@@ -191,11 +236,6 @@ promote() {
   if ! is_empty "$SENTINEL_COMPONENT_NAME"; then
     register_promoted_pod || return 1
   fi
-
-  if ! is_empty "$unreachable_pods"; then
-    echo "Warning: $unreachable_pods didn't answer; each follows $primary_host once REPLICATION_MODE is taken away and it restarts."
-  fi
-  echo "promoted $CURRENT_POD_NAME. Take REPLICATION_MODE away next."
 }
 
 # The sentinel account lost SLAVEOF and REPLICAOF while REPLICATION_MODE was set
@@ -210,12 +250,32 @@ register_promoted_pod() {
       promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" +slaveof +replicaof || return 1
     fi
   done
+  local addr
   for sentinel in $(split "$SENTINEL_POD_FQDN_LIST" ","); do
-    # A sentinel that still monitors the name would keep its old address.
-    execute_sentinel_sub_command "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "SENTINEL REMOVE $master_name" >/dev/null 2>&1 || true
+    # register_to_sentinel keeps whatever address a sentinel already monitors
+    # the name at, so one that monitors another address forgets it first.
+    addr=$(query_sentinel_master_addr "$sentinel" "$master_name") || return 1
+    if ! is_empty "$addr" && ! is_primary_addr "$addr"; then
+      echo "sentinel $sentinel monitors $master_name at $addr; removing it."
+      execute_sentinel_sub_command "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "SENTINEL REMOVE $master_name" >/dev/null || return 1
+    fi
     ( register_to_sentinel "$sentinel" "$master_name" "$primary_host" "$primary_port" ) || return 1
+    addr=$(query_sentinel_master_addr "$sentinel" "$master_name") || return 1
+    if ! is_primary_addr "$addr"; then
+      echo "Error: sentinel $sentinel monitors $master_name at '${addr:-nothing}', not $primary_host $primary_port." >&2
+      return 1
+    fi
   done
   echo "every sentinel monitors $primary_host:$primary_port as $master_name."
+}
+
+# is_primary_addr "<host> <port>": whether a sentinel's answer names the
+# promoted pod. A sentinel without announce-hostnames answers with its IP.
+is_primary_addr() {
+  local host="${1% *}" port="${1##* }"
+  [ "$port" = "$primary_port" ] || return 1
+  [ "$host" = "$primary_host" ] && return 0
+  [ -n "$host" ] && getent hosts "$primary_host" | awk '{ print $1 }' | grep -qxF "$host"
 }
 
 # When included from shellspec, __SOURCED__ is defined and the script ends here.

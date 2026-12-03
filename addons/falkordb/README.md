@@ -1606,7 +1606,8 @@ In either mode:
   `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
   a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a
   Sentinel that couldn't be asked can't redirect a pod either;
-- a pod that runs as master, once promoted, holds the `primary` role.
+- a pod that runs as master, once promoted, holds the `primary` role (the
+  lowest of them, if two were promoted by hand).
   Otherwise the pod with the lowest ordinal that answers holds it, because
   KubeBlocks needs one to finish provisioning and the primary Service needs an
   endpoint: ordinal 0, or the next pod while ordinal 0 is down. It's a replica
@@ -1639,14 +1640,19 @@ spec:
 
 It runs on the pod that holds the `primary` role and:
 
-1. refuses unless `REPLICATION_MODE` is `fenced`, or another pod already runs
-   as master;
+1. refuses unless `REPLICATION_MODE` is `fenced`; when another pod already
+   runs as master; when a pod answers with an error, such as `NOAUTH`, so its
+   role is unknown; or when this pod was promoted by hand behind another pod;
 2. reads every pod's replication offset. If another pod received more of the
    old source's stream, this pod replicates from it until it has caught up;
 3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets
    `replica-priority` back to `100` on every pod;
 4. with Sentinels, gives the Sentinel account `SLAVEOF` and `REPLICAOF` back
-   and registers this pod with every Sentinel.
+   and registers this pod with every Sentinel, replacing any other address
+   one monitors the cluster at, then checks each one names this pod.
+
+On a cluster without a password the default user gets `REPLICAOF` back
+first; if the promotion fails, it is taken back, so the cluster stays fenced.
 
 A pod that doesn't answer is left out; it follows the new primary once it
 restarts without `REPLICATION_MODE`. Running it again after it succeeded

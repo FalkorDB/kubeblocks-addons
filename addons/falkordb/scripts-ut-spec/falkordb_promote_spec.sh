@@ -37,6 +37,10 @@ Describe "falkordb-promote.sh"
     shift
     [ -f "$STATE/$host.role" ] || return 1
     echo "$host $*" >> "$STATE/calls"
+    if [ -f "$STATE/$host.error" ]; then
+      cat "$STATE/$host.error"
+      return 0
+    fi
     case "$*" in
       "INFO replication")
         printf 'role:%s\r\nmaster_repl_offset:%s\r\nmaster_link_status:%s\r\n' \
@@ -61,8 +65,19 @@ Describe "falkordb-promote.sh"
     esac
   }
   calls() { cat "$STATE/calls"; }
-  register_to_sentinel() { echo "register $*" >> "$STATE/calls"; }
-  execute_sentinel_sub_command() { echo "sentinel $1 $3" >> "$STATE/calls"; }
+  # A sentinel's monitored address lives in $STATE/sent-<host>. Like the real
+  # one, register_to_sentinel keeps an address that is already there.
+  register_to_sentinel() {
+    echo "register $*" >> "$STATE/calls"
+    [ -s "$STATE/sent-$1" ] || echo "$3 $4" > "$STATE/sent-$1"
+  }
+  execute_sentinel_sub_command() {
+    echo "sentinel $1 $3" >> "$STATE/calls"
+    case "$3" in "SENTINEL REMOVE"*) : > "$STATE/sent-$1" ;; esac
+  }
+  query_sentinel_master_addr() { cat "$STATE/sent-$1" 2>/dev/null || true; }
+  # P0 resolves to 10.0.0.10, any other name to nothing.
+  getent() { [ "$2" = "$P0" ] && echo "10.0.0.10       $P0"; return 0; }
 
   setup() {
     STATE=$(mktemp -d)
@@ -208,7 +223,80 @@ Describe "falkordb-promote.sh"
     The status should be success
     The stdout should include "every sentinel monitors $P0:6379 as graph-falkordb"
     The result of function calls should include "$P1 ACL SETUSER kbreplicator-sentinel +slaveof +replicaof"
-    The result of function calls should include "sentinel s-0.sent SENTINEL REMOVE graph-falkordb"
     The result of function calls should include "register s-1.sent graph-falkordb $P0 6379"
+    The result of function calls should not include "SENTINEL REMOVE"
+  End
+
+  It "makes a sentinel that monitors another address forget it first"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    echo "$P1 6379" > "$STATE/sent-s-0.sent"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    When call promote
+    The status should be success
+    The stdout should include "monitors graph-falkordb at $P1 6379; removing it"
+    The contents of file "$STATE/sent-s-0.sent" should eq "$P0 6379"
+  End
+
+  It "accepts a sentinel that names the promoted pod by its IP"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    echo "10.0.0.10 6379" > "$STATE/sent-s-0.sent"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    When call promote
+    The status should be success
+    The stdout should include "every sentinel monitors"
+    The result of function calls should not include "SENTINEL REMOVE"
+  End
+
+  It "fails when a sentinel still monitors another address after registering"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    execute_sentinel_sub_command() { echo "sentinel $1 $3" >> "$STATE/calls"; }
+    echo "$P1 6379" > "$STATE/sent-s-0.sent"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    When call promote
+    The status should be failure
+    The stdout should include "removing it"
+    The stderr should include "monitors graph-falkordb at '$P1 6379', not $P0 6379"
+  End
+
+  It "fails, rather than leave it out, when a pod answers with an error"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" master 900
+    echo "NOAUTH Authentication required." > "$STATE/$P2.error"
+    When call promote
+    The status should be failure
+    The stdout should include "role slave"
+    The stderr should include "$P2 answered 'NOAUTH Authentication required.'"
+    The result of function calls should not include "REPLICAOF"
+  End
+
+  It "refuses a master promoted by hand behind another pod"
+    pod "$P0" master 400
+    pod "$P1" slave 500
+    When call promote
+    The status should be failure
+    The stdout should include "role master"
+    The stderr should include "$P1 is ahead of it (offset 500 against 400)"
+    The result of function calls should not include "REPLICAOF"
+  End
+
+  It "takes the default user's REPLICAOF back when the promotion fails"
+    REDIS_DEFAULT_PASSWORD=""
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    STALLED=1
+    PROMOTE_CATCH_UP_TIMEOUT=0
+    When call promote
+    The status should be failure
+    The stdout should include "ahead of"
+    The stderr should include "didn't catch up"
+    The result of function calls should include "$P0 ACL SETUSER default -slaveof -replicaof"
+    The result of function calls should include "$P1 ACL SETUSER default -slaveof -replicaof"
   End
 End

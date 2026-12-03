@@ -70,23 +70,26 @@ external_replication_role() {
     wait
   )
 
-  local self_state=down peer_master=false lower_up=false
+  local self_state=down peer_master=false lower_master=false lower_up=false
   while read -r pod ordinal state; do
     [ -n "$pod" ] || continue
     if [ "$pod" = "$current" ]; then
       self_state="$state"
     elif [ "$state" = master ]; then
       peer_master=true
+      [ "$ordinal" -lt "$current_ordinal" ] && lower_master=true
     elif [ "$state" = up ] && [ "$ordinal" -lt "$current_ordinal" ]; then
       lower_up=true
     fi
   done <<< "$states"
 
   # A pod whose own server doesn't answer never holds the role, so the next
-  # pod that answers takes it.
-  if [ "$self_state" = master ]; then
+  # pod that answers takes it. When several pods run as master (two promoted
+  # by hand), only the lowest of them holds it, so one pod has the role and
+  # the primary Service one endpoint.
+  if [ "$self_state" = master ] && ! $lower_master; then
     printf '%s' primary
-  elif [ "$self_state" = down ] || $peer_master || $lower_up; then
+  elif [ "$self_state" != up ] || $peer_master || $lower_up; then
     printf '%s' secondary
   else
     printf '%s' primary

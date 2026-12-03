@@ -77,6 +77,20 @@ Describe "FalkorDB Role Probe Script Tests"
       The stdout should eq "primary"
     End
 
+    It "gives it to the lowest of two masters only"
+      CURRENT_POD_NAME="graph-falkordb-2"
+      STATES="graph-falkordb-1=master,graph-falkordb-2=master"
+      When call probe_role
+      The stdout should eq "secondary"
+    End
+
+    It "keeps it on the lower of two masters"
+      CURRENT_POD_NAME="graph-falkordb-1"
+      STATES="graph-falkordb-1=master,graph-falkordb-2=master"
+      When call probe_role
+      The stdout should eq "primary"
+    End
+
     It "takes it from ordinal 0 while another pod runs as master"
       CURRENT_POD_NAME="graph-falkordb-0"
       STATES="graph-falkordb-2=master"
