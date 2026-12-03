@@ -264,7 +264,7 @@ Describe 'register_to_sentinel.sh'
       registered_down_after() { register_to_sentinel_wrapper && resolve_sentinel_setting down-after-milliseconds; }
       When call registered_down_after
       The status should be success
-      The stdout should include "keeping the settings fdb-falkordb-sent-0.fdb-falkordb-sent-headless.test.svc has for fdb-falkordb"
+      The stdout should include "keeping the settings 1 sentinel(s) have for fdb-falkordb"
       The stdout should end with "5000"
     End
 
@@ -416,13 +416,12 @@ Describe 'register_to_sentinel.sh'
       The output should eq "12000"
     End
 
-    It 'keeps the settings of the first sentinel that reports them'
+    It 'keeps the settings of the only sentinel that reports them'
       KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
       SENTINEL_DOWN_AFTER_MILLISECONDS=12000
       query_sentinel_master_settings() {
         case "$1" in
           sent-1.h) printf '%s\n' "quorum 3" "down-after-milliseconds 5000" ;;
-          sent-2.h) echo "down-after-milliseconds 7000" ;;
         esac
       }
       loaded() { load_established_sentinel_settings >/dev/null; resolve_sentinel_setting down-after-milliseconds; resolve_sentinel_setting quorum; resolve_sentinel_setting failover-timeout; }
@@ -431,6 +430,39 @@ Describe 'register_to_sentinel.sh'
       The line 2 of output should eq "3"
       # a setting the sentinel did not report comes from the env or the default
       The line 3 of output should eq "60000"
+    End
+
+    # A run cut short after SENTINEL monitor left sent-0 with Redis's defaults;
+    # the retry must keep what the other sentinels have.
+    It 'keeps the settings most sentinels have, not the first one'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      query_sentinel_master_settings() {
+        case "$1" in
+          sent-0.h) printf '%s\n' "quorum 2" "down-after-milliseconds 30000" "failover-timeout 180000" "parallel-syncs 1" ;;
+          *) printf '%s\n' "quorum 2" "down-after-milliseconds 5000" "failover-timeout 60000" "parallel-syncs 1" ;;
+        esac
+      }
+      loaded() { load_established_sentinel_settings; resolve_sentinel_setting down-after-milliseconds; resolve_sentinel_setting failover-timeout; }
+      When call loaded
+      The line 1 of output should eq "keeping the settings 2 sentinel(s) have for fdb-falkordb: quorum=2,down-after-milliseconds=5000,failover-timeout=60000,parallel-syncs=1"
+      The line 2 of output should eq "5000"
+      The line 3 of output should eq "60000"
+    End
+
+    It 'fails when the sentinels disagree with no majority'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      query_sentinel_master_settings() {
+        case "$1" in
+          sent-0.h) echo "down-after-milliseconds 30000" ;;
+          sent-1.h) echo "down-after-milliseconds 5000" ;;
+          sent-2.h) echo "sentinel $1 cannot be reached" >&2; return 1 ;;
+        esac
+      }
+      When call load_established_sentinel_settings
+      The status should be failure
+      The stderr should include "the sentinels disagree on the settings for fdb-falkordb, with no majority"
+      The stderr should include "down-after-milliseconds=5000 (1)"
+      The stderr should include "down-after-milliseconds=30000 (1)"
     End
 
     It 'uses the configured settings when every sentinel answers that it monitors nothing'

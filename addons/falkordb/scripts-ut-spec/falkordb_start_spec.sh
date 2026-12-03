@@ -1491,6 +1491,19 @@ Describe "FalkorDB Start Bash Script Tests"
       The lines of stdout should eq 3
     End
 
+    # SENTINEL SET takes larger values; one would wrap the deadline, and the
+    # wait would end at once while the failover runs on.
+    It "caps a down-after-milliseconds above 2^31-1 instead of not waiting"
+      sentinel_failover_wait_ms=""
+      get_sentinel_primary_flags() {
+        if [ "$(round_of "$1")" -eq 1 ]; then echo "master,failover_in_progress 9223372036854775807"; else echo "master"; fi
+      }
+      When call wait_while_sentinel_fails_over_current_pod
+      # waited a round for the failover to end, rather than exiting at once
+      The status should be success
+      The stdout should include "is failing over this pod, its primary; waiting for it before starting"
+    End
+
     It "reports the down-after-milliseconds it waited for"
       sentinel_failover_wait_ms=""
       get_sentinel_primary_flags() { echo "master,failover_in_progress 2000"; }

@@ -530,16 +530,19 @@ query_sentinel_master_settings() {
 
 # usage: load_established_sentinel_settings
 # Only when KEEP_ESTABLISHED_SENTINEL_SETTINGS is true, that is when the ops
-# registers a database that already runs: sets the established_* settings
-# from the first sentinel that monitors the master, so that re-registering
-# keeps the settings the database has, which may differ from the env (set at
-# creation) and the defaults (which change between addon versions). The rebuilt
-# sentinel (REBUILD_SENTINEL_POD_NAME) is never asked: it has lost its settings.
-# Fails when no sentinel reported settings and some could not be asked: they may
-# well have them, and registering the configured ones instead would overwrite
-# the settings the database runs with.
+# registers a database that already runs: sets the established_* settings to
+# the ones most sentinels that monitor the master report, so that
+# re-registering keeps the settings the database has, which may differ from the
+# env (set at creation) and the defaults (which change between addon versions).
+# Not the first sentinel's: a run cut short between SENTINEL monitor and the
+# SENTINEL set commands leaves one sentinel with Redis's own defaults, and a
+# retry must not copy those to the others. The rebuilt sentinel
+# (REBUILD_SENTINEL_POD_NAME) is never asked: it has lost its settings.
+# Fails when sentinels disagree with no majority, or when none reported settings
+# and some could not be asked: they may well have them, and registering the
+# configured ones instead would overwrite the settings the database runs with.
 load_established_sentinel_settings() {
-  local sentinel_pod_fqdn settings field value unanswered=0
+  local sentinel_pod_fqdn settings reports="" counts top second field value unanswered=0
   if [ "$KEEP_ESTABLISHED_SENTINEL_SETTINGS" != "true" ]; then
     return 0
   fi
@@ -554,17 +557,30 @@ load_established_sentinel_settings() {
     if is_empty "$settings"; then
       continue
     fi
-    while read -r field value; do
-      printf -v "established_${field//-/_}" '%s' "$value"
-    done <<< "$settings"
-    echo "keeping the settings $sentinel_pod_fqdn has for $master_name: $(echo "$settings" | paste -sd, -)"
-    return 0
+    # one line per sentinel, `field=value` pairs in the order of sentinel_setting_fields
+    reports+="$(echo "$settings" | tr ' ' '=' | paste -sd, -)"$'\n'
   done
-  if [ "$unanswered" -gt 0 ]; then
-    echo "Error: no reachable sentinel reported settings for $master_name and $unanswered could not be asked; not registering, so that the settings it runs with are not overwritten. Retry once the sentinels are reachable." >&2
+  if is_empty "$reports"; then
+    if [ "$unanswered" -gt 0 ]; then
+      echo "Error: no reachable sentinel reported settings for $master_name and $unanswered could not be asked; not registering, so that the settings it runs with are not overwritten. Retry once the sentinels are reachable." >&2
+      return 1
+    fi
+    echo "no established sentinel reported settings for $master_name, using the configured ones."
+    return 0
+  fi
+  # "<count> <settings>" lines, the most reported first
+  counts=$(printf '%s' "$reports" | sort | uniq -c | sort -rn)
+  top=$(echo "$counts" | sed -n 1p | awk '{print $1}')
+  second=$(echo "$counts" | sed -n 2p | awk '{print $1}')
+  if [ "${second:-0}" -eq "$top" ]; then
+    echo "Error: the sentinels disagree on the settings for $master_name, with no majority: $(echo "$counts" | awk '{print $2 " (" $1 ")"}' | paste -sd' ' -); not registering. Set them with SENTINEL SET on every sentinel, then retry." >&2
     return 1
   fi
-  echo "no established sentinel reported settings for $master_name, using the configured ones."
+  settings=$(echo "$counts" | sed -n 1p | awk '{print $2}')
+  while IFS='=' read -r field value; do
+    printf -v "established_${field//-/_}" '%s' "$value"
+  done <<< "$(echo "$settings" | tr ',' '\n')"
+  echo "keeping the settings $top sentinel(s) have for $master_name: $settings"
 }
 
 # The master as the established sentinels see it now. After a failover this is no

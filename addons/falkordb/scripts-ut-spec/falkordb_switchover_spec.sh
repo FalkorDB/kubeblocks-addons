@@ -480,6 +480,13 @@ master_host:redis-master"
         The output should eq "5000"
       End
 
+      # SENTINEL SET takes larger values; one would wrap the deadlines
+      It "caps a failover-timeout above 2^31-1"
+        redis_config_get() { printf '%s\r\n' name redis failover-timeout 99999999999999999999; }
+        When call get_sentinel_failover_timeout_ms
+        The output should eq "2147483647"
+      End
+
       It "reads the failover-timeout the first sentinel that answers has"
         redis_config_get() { [ "$1" = "sentinel2" ] && printf '%s\r\n' name redis failover-timeout 120000; }
         When call get_sentinel_failover_timeout_ms
@@ -634,6 +641,20 @@ master_host:redis-master"
         The line 2 of stdout should eq "until +5000 at +0"
         # then without it, from the pause's end, for failover-timeout and 15 s
         The line 3 of stdout should eq "until +80000 at +5000"
+      End
+
+      # A sentinel that does not answer must not hold the watch up once the
+      # pause has run out, while the old primary takes writes again.
+      It "reads the failover-timeout before it pauses writes"
+        failover_started=""
+        order_file="./switch-order"
+        : > "$order_file"
+        get_sentinel_failover_timeout_ms() { echo "read failover-timeout" >> "$order_file"; echo 60000; }
+        execute_sub_command() { echo "cmd $1: $4" >> "$order_file"; return 0; }
+        ordered() { failover_with_writes_paused "redis1" >/dev/null 2>&1; sed -n 1,2p "$order_file"; rm -f "$order_file"; }
+        When call ordered
+        The line 1 of output should eq "read failover-timeout"
+        The line 2 of output should eq "cmd redis1: CLIENT PAUSE 5000 WRITE"
       End
 
       It "watches a failover that outlasts the pause for the failover-timeout sentinel has"

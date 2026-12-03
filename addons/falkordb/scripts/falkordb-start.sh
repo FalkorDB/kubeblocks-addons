@@ -309,7 +309,12 @@ wait_while_sentinel_fails_over_current_pod() {
       fi
       reply=$(cat "$replies/$i")
       read -r flags down_after <<< "$reply"
-      if [ "$budget_known" != true ] && [[ "$down_after" =~ ^[0-9]+$ ]] && [ "$down_after" -gt 0 ]; then
+      if [ "$budget_known" != true ] && [[ "$down_after" =~ ^[1-9][0-9]*$ ]]; then
+        # capped at 2^31-1: a larger value would wrap the deadline below and
+        # end the wait at once, while a failover may still be running
+        if [ "${#down_after}" -gt 10 ] || [ "$down_after" -gt 2147483647 ]; then
+          down_after=2147483647
+        fi
         budget_ms=$down_after
         deadline=$((started + budget_ms))
         budget_known=true

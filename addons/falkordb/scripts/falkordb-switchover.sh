@@ -387,8 +387,12 @@ get_sentinel_master_setting() {
   for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
     output=$(redis_config_get "$sentinel_pod_fqdn" "$SENTINEL_SERVICE_PORT" "$SENTINEL_PASSWORD" "SENTINEL master $master_name" 2>/dev/null) || continue
     value=$(echo "${output//$'\r'/}" | sed -n "/^${field}\$/{n;p;q;}")
-    # at most 2^31-1: it is added to timestamps in signed arithmetic
-    if [[ "$value" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$value" -le 2147483647 ]; then
+    if [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+      # capped at 2^31-1: it is added to timestamps in signed arithmetic, and a
+      # larger value sentinel was given by hand would wrap the deadline
+      if [ "${#value}" -gt 10 ] || [ "$value" -gt 2147483647 ]; then
+        value=2147483647
+      fi
       echo "$value"
       return 0
     fi
@@ -591,6 +595,9 @@ failover_with_writes_paused() {
     return 1
   fi
   write_pause_ms=$(get_sentinel_down_after_ms)
+  # read now, not when the pause has run out: a sentinel that does not answer
+  # would then hold the watch up while the old primary takes writes again
+  watch_seconds=$(( ($(get_sentinel_failover_timeout_ms) + 999) / 1000 + 15 ))
 
   # The pause counts from before it is asked for, so the deadline never falls
   # after the pause has really ended.
@@ -632,7 +639,6 @@ failover_with_writes_paused() {
     fence_deadline_ms=""
     echo "Warning: sentinel has not switched within the $write_pause_ms ms writes may stay paused; $old_primary takes writes again until it is demoted" >&2
     switch_rc=0
-    watch_seconds=$(( ($(get_sentinel_failover_timeout_ms) + 999) / 1000 + 15 ))
     wait_for_sentinel_to_switch_master "$initial_addr" "$(( $(now_ms) + watch_seconds * 1000 ))" 1 || switch_rc=$?
     if [ $switch_rc -eq 1 ]; then
       echo "Error: sentinel is still failing over from $initial_addr after another ${watch_seconds}s" >&2
