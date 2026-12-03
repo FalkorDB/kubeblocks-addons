@@ -124,6 +124,14 @@ spec:
         - podLogs:
             selector: app.kubernetes.io/instance=fdb-fol
             tail: 100
+      cleanup:
+        # Script-created, so chainsaw does not track it and namespace GC would
+        # be what removes it. See 28-external-hostname-sharding for why that
+        # wedges a component that declares a preTerminate action.
+        - script:
+            content: |
+              kubectl delete cluster fdb-fol -n "$NAMESPACE" \
+                --ignore-not-found --wait=true --timeout=5m
 
     - name: every follower pod replicates the source and takes no writes
       try:
@@ -144,7 +152,13 @@ spec:
                 fdb_assert_config "$NAMESPACE" "$pod" replica-priority 0
                 fdb_assert_config "$NAMESPACE" "$pod" replica-read-only yes
                 # A Sentinel that still monitors the follower can't redirect it.
-                if fdb_cli "$NAMESPACE" "$pod" ACL GETUSER kbreplicator-sentinel | tr -d '\r' | grep -q slaveof; then
+                # The account must be read: an error or no reply proves nothing.
+                acl="$(fdb_cli "$NAMESPACE" "$pod" ACL GETUSER kbreplicator-sentinel | tr -d '\r')"
+                if ! printf '%s\n' "$acl" | grep -qx commands; then
+                  fdb_fail "$pod did not return the sentinel account: '$acl'"
+                  exit 1
+                fi
+                if printf '%s\n' "$acl" | grep -q slaveof; then
                   fdb_fail "$pod still lets sentinel run SLAVEOF"
                   exit 1
                 fi

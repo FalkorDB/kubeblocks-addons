@@ -1599,8 +1599,9 @@ In either mode:
 
 - every pod starts as a replica (of the source, or of `fenced.invalid`, which
   never resolves) with `replica-priority 0` and `replica-read-only yes`, so it
-  serves reads, refuses writes with `READONLY`, and can't be promoted. A
-  reconfigure that would change either is refused;
+  serves reads, refuses writes with `READONLY`, and Sentinel never promotes it
+  (an operator still can by hand, see below). A reconfigure that would change
+  either is refused;
 - the cluster's Sentinels stop monitoring it: each pod that starts asks them to
   `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
   a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a

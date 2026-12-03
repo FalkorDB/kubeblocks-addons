@@ -67,6 +67,22 @@ Describe "FalkorDB Reload Parameter Script Tests"
       The contents of file "$redis_cli_log" should not include "CONFIG SET"
     End
 
+    It "refuses to make a follower's replicas promotable"
+      REPLICATION_MODE="follower"
+      When call reload_redis_parameter "replica-priority" "100"
+      The status should be failure
+      The stderr should include "replica-priority stays 0 while REPLICATION_MODE is follower"
+      The contents of file "$redis_cli_log" should not include "CONFIG SET"
+    End
+
+    It "refuses to make a fenced deployment's replicas writable"
+      REPLICATION_MODE="fenced"
+      When call reload_redis_parameter "replica-read-only" "no"
+      The status should be failure
+      The stderr should include "replica-read-only stays yes while REPLICATION_MODE is fenced"
+      The contents of file "$redis_cli_log" should not include "CONFIG SET"
+    End
+
     It "refuses the slave-read-only alias, in any case"
       REPLICATION_MODE="follower"
       When call reload_redis_parameter "Slave-Read-Only" "NO"

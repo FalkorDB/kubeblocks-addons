@@ -331,7 +331,8 @@ remove_component_from_sentinels() {
     # `|| true`: a sentinel that cannot be reached must not end the start
     # under `set -e`; its reply is reported below instead.
     if is_empty "$SENTINEL_PASSWORD"; then
-      output=$(timeout 5 redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
+      # An inherited REDISCLI_AUTH would make it send AUTH all the same.
+      output=$(unset REDISCLI_AUTH; timeout 5 redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
     else
       output=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 5 redis-cli $REDIS_CLI_TLS_CMD --user "${SENTINEL_USER:-default}" --no-auth-warning -h "$sentinel" -p "$sentinel_port" sentinel remove "$master_name" 2>&1) || true
     fi

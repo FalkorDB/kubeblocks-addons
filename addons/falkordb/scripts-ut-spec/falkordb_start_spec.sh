@@ -528,6 +528,20 @@ Describe "FalkorDB Start Bash Script Tests"
       The stdout should not include "-a sentinel-secret"
     End
 
+    It "sends no password to a password-less sentinel, even one inherited"
+      export REDISCLI_AUTH="inherited-secret"
+      # A password-less sentinel rejects the AUTH an inherited password sends.
+      redis-cli() {
+        if [ -n "${REDISCLI_AUTH:-}" ]; then echo "ERR AUTH <password> called without any password configured"; return 0; fi
+        printf 'OK\r\n'
+      }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should include "sentinel sent-0.example no longer monitors graph-falkordb."
+      The stdout should not include "Warning"
+      The variable REDISCLI_AUTH should eq "inherited-secret"
+    End
+
     It "does nothing without sentinels"
       unset SENTINEL_COMPONENT_NAME
       redis-cli() { echo "called"; }
