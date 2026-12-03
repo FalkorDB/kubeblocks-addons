@@ -81,7 +81,9 @@ read_pod_states() {
     role=$(info_field "$info" role)
     if is_empty "$role"; then
       first=$(printf '%s\n' "$info" | tr -d '\r' | head -n 1)
-      if [[ "$first" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
+      # An error reply starts with an upper-case code, after "(error) " when
+      # redis-cli writes to a terminal.
+      if [[ "${first#(error) }" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
         echo "Error: $fqdn answered '$first', so its role is unknown; it may be a master. Fix it and run the promotion again." >&2
         return 1
       fi

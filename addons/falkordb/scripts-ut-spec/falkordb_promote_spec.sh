@@ -276,6 +276,16 @@ Describe "falkordb-promote.sh"
     The result of function calls should not include "REPLICAOF"
   End
 
+  It "fails on an error reply in redis-cli's terminal form too"
+    pod "$P0" slave 500
+    pod "$P1" master 900
+    echo "(error) NOAUTH Authentication required." > "$STATE/$P1.error"
+    When call promote
+    The status should be failure
+    The stdout should include "role slave"
+    The stderr should include "$P1 answered '(error) NOAUTH Authentication required.'"
+  End
+
   It "refuses a master promoted by hand behind another pod"
     pod "$P0" master 400
     pod "$P1" slave 500

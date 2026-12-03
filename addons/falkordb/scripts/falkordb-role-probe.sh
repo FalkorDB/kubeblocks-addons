@@ -35,7 +35,8 @@ pod_state() {
       redis-cli ${REDIS_CLI_TLS_CMD:-} -h "$host" -p "${SERVICE_PORT:-6379}" ROLE 2>&1) || status=$?
   fi
   # Only a reply from the server counts: ROLE's first line, or an error reply,
-  # which starts with an upper-case code (LOADING, NOAUTH, ERR...). What
+  # which starts with an upper-case code (LOADING, NOAUTH, ERR...), after
+  # "(error) " when redis-cli writes to a terminal. What
   # redis-cli says itself when it gets no reply (Could not connect, a TLS
   # handshake or a reset connection) doesn't, and timeout exits 124.
   local first="${output%%$'\n'*}"
@@ -44,7 +45,7 @@ pod_state() {
     printf '%s' down
   elif [ "$first" = master ]; then
     printf '%s' master
-  elif [ "$first" = slave ] || [[ "$first" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
+  elif [ "$first" = slave ] || [[ "${first#(error) }" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
     printf '%s' up
   else
     printf '%s' down

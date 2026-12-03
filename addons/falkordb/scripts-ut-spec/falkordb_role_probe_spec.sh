@@ -139,6 +139,12 @@ Describe "FalkorDB Role Probe Script Tests"
       The stdout should eq "up"
     End
 
+    It "takes an error reply in redis-cli's terminal form as up"
+      redis_reply() { echo "(error) LOADING Redis is loading the dataset in memory"; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "up"
+    End
+
     It "takes a refused connection or an unknown name as down"
       redis_reply() { echo "Could not connect to Redis at graph-falkordb-0.h:6379: Name or service not known"; return 1; }
       When call pod_state graph-falkordb-0.h
