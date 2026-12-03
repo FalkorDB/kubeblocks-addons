@@ -77,8 +77,8 @@ Describe "falkordb-promote.sh"
           printf 'flags\ncommands\n%s\n' "$(cat "$STATE/$host.acl-$3")"
         fi
         ;;
-      "ACL SETUSER "*" +slaveof +replicaof" | "ACL SETUSER "*" -slaveof -replicaof")
-        echo "$(cat "$STATE/$host.acl-$3") $4 $5" > "$STATE/$host.acl-$3"
+      "ACL SETUSER "*)
+        echo "$(cat "$STATE/$host.acl-$3") ${*:4}" > "$STATE/$host.acl-$3"
         echo OK
         ;;
       "CONFIG GET replica-priority") printf 'replica-priority\n%s\n' "$(cat "$STATE/$host.priority")" ;;
@@ -426,6 +426,23 @@ Describe "falkordb-promote.sh"
     The contents of file "$STATE/$P0.master" should eq "fenced.invalid 6379"
   End
 
+  It "grants, and takes back, only the command an account lacked"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    SENTINEL_ACCOUNT=1
+    # The sentinel account outside REPLICATION_MODE: SLAVEOF, not REPLICAOF.
+    register_to_sentinel() { echo "register $*" >> "$STATE/calls"; return 1; }
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    for p in "$P0" "$P1"; do echo "$SENTINEL_RULES +slaveof" > "$STATE/$p.acl-kbreplicator-sentinel"; done
+    When call promote
+    The status should be failure
+    The stderr should include "putting back"
+    The result of function calls should include "$P1 ACL SETUSER kbreplicator-sentinel +replicaof"
+    The result of function calls should not include "+slaveof +replicaof"
+    The contents of file "$STATE/$P1.acl-kbreplicator-sentinel" should eq "$SENTINEL_RULES +slaveof +replicaof -replicaof"
+  End
+
   Describe "acl_lacks_replicaof()"
     getuser() { printf 'flags\non\ncommands\n%s\nkeys\n~*\n' "$RULES"; }
     promote_cli() { [ -n "${RULES:-}" ] && getuser; return 0; }
@@ -434,12 +451,14 @@ Describe "falkordb-promote.sh"
       RULES="$SENTINEL_RULES"
       When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
       The status should be success
+      The variable acl_missing should eq "slaveof replicaof"
     End
 
     It "takes the sentinel account of a cluster outside REPLICATION_MODE, with +slaveof only, as lacking REPLICAOF"
       RULES="-@all +multi +slaveof +ping +exec"
       When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
       The status should be success
+      The variable acl_missing should eq "replicaof"
     End
 
     It "takes the passwordless default user REPLICATION_MODE leaves as lacking"

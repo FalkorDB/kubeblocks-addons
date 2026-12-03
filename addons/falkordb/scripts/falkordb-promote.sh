@@ -62,10 +62,14 @@ info_field() {
 # an allowlist (-@all ...) without them, and the passwordless default user
 # denies them (+@all -slaveof -replicaof). One that already may, after an
 # earlier run that got that far, isn't this run's to grant or take back.
-# Returns 0 when it lacks them, 1 when it has them or doesn't exist (a nil
-# reply), and 2, saying why, when the account can't be read.
+# Returns 0 when it lacks them, with the ones it lacks in acl_missing; 1 when
+# it has them or doesn't exist (a nil reply); and 2, saying why, when the
+# account can't be read. Only what acl_missing names is granted, and taken
+# back on a failure: a sentinel account outside REPLICATION_MODE already has
+# SLAVEOF, and keeps it.
 acl_lacks_replicaof() {
-  local account commands status=0
+  local account commands command status=0
+  acl_missing=""
   account=$(promote_cli "$1" ACL GETUSER "$2" 2>&1) || status=$?
   account=$(printf '%s' "$account" | tr -d '\r')
   if [ "$status" -ne 0 ] || is_error_reply "$account"; then
@@ -75,7 +79,18 @@ acl_lacks_replicaof() {
   is_empty "$account" && return 1
   # ACL GETUSER prints each field's name on a line and its value on the next.
   commands=$(printf '%s\n' "$account" | awk 'previous == "commands" { print; exit } { previous = $0 }')
-  ! acl_allows "$commands" slaveof || ! acl_allows "$commands" replicaof
+  for command in slaveof replicaof; do
+    acl_allows "$commands" "$command" || acl_missing="${acl_missing:+$acl_missing }$command"
+  done
+  [ -n "$acl_missing" ]
+}
+
+# acl_rules <+|-> <commands...>: "+slaveof +replicaof" and the like.
+acl_rules() {
+  local sign="$1" command rules=""
+  shift
+  for command in "$@"; do rules="${rules:+$rules }$sign$command"; done
+  printf '%s' "$rules"
 }
 
 # is_error_reply <output>: whether redis-cli's output is an error reply (an
@@ -217,11 +232,11 @@ promote() {
   # while REPLICATION_MODE is set (see build_redis_default_accounts), and a
   # Sentinel connects as that user: the grant is taken back if anything after
   # it fails, so the cluster stays fenced.
-  granted_pods=""
+  declare -gA default_grants=()
   changed_masters=""
   priority_pods=""
   declare -gA prev_priority=()
-  sentinel_granted_pods=""
+  declare -gA sentinel_grants=()
   registered_sentinels=""
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
     local lacks
@@ -230,8 +245,9 @@ promote() {
       acl_lacks_replicaof "$fqdn" default || lacks=$?
       [ "$lacks" -eq 2 ] && { revoke_grants; return 1; }
       [ "$lacks" -eq 1 ] && continue
-      granted_pods="${granted_pods:+$granted_pods }$fqdn"
-      promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || { revoke_grants; return 1; }
+      default_grants[$fqdn]="$acl_missing"
+      # shellcheck disable=SC2046,SC2086 # one rule per word
+      promote_cli_ok "$fqdn" ACL SETUSER default $(acl_rules + $acl_missing) || { revoke_grants; return 1; }
     done
   fi
   if ! promote_target; then
@@ -258,9 +274,13 @@ roll_back() {
     execute_sentinel_sub_command "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "SENTINEL REMOVE $master_name" >/dev/null ||
       echo "Warning: sentinel $sentinel may still monitor $master_name; run SENTINEL REMOVE $master_name there." >&2
   done
-  for fqdn in $sentinel_granted_pods; do
-    promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" -slaveof -replicaof ||
-      echo "Warning: couldn't take SLAVEOF back from $sentinel_user on $fqdn; run ACL SETUSER $sentinel_user -slaveof -replicaof there." >&2
+  local rules
+  for fqdn in "${!sentinel_grants[@]}"; do
+    # shellcheck disable=SC2086 # one rule per word
+    rules=$(acl_rules - ${sentinel_grants[$fqdn]})
+    # shellcheck disable=SC2086
+    promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" $rules ||
+      echo "Warning: couldn't take ${sentinel_grants[$fqdn]} back from $sentinel_user on $fqdn; run ACL SETUSER $sentinel_user $rules there." >&2
   done
   for fqdn in $priority_pods; do
     promote_cli_ok "$fqdn" CONFIG SET replica-priority "${prev_priority[$fqdn]:-0}" ||
@@ -277,10 +297,13 @@ roll_back() {
 }
 
 revoke_grants() {
-  local fqdn
-  for fqdn in $granted_pods; do
-    promote_cli_ok "$fqdn" ACL SETUSER default -slaveof -replicaof ||
-      echo "Warning: couldn't take REPLICAOF back from the default user on $fqdn; run ACL SETUSER default -slaveof -replicaof there." >&2
+  local fqdn rules
+  for fqdn in "${!default_grants[@]}"; do
+    # shellcheck disable=SC2086 # one rule per word
+    rules=$(acl_rules - ${default_grants[$fqdn]})
+    # shellcheck disable=SC2086
+    promote_cli_ok "$fqdn" ACL SETUSER default $rules ||
+      echo "Warning: couldn't take ${default_grants[$fqdn]} back from the default user on $fqdn; run ACL SETUSER default $rules there." >&2
   done
 }
 
@@ -361,8 +384,9 @@ register_promoted_pod() {
     acl_lacks_replicaof "$fqdn" "$sentinel_user" || lacks=$?
     [ "$lacks" -eq 2 ] && return 1
     if [ "$lacks" -eq 0 ]; then
-      sentinel_granted_pods="$sentinel_granted_pods $fqdn"
-      promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" +slaveof +replicaof || return 1
+      sentinel_grants[$fqdn]="$acl_missing"
+      # shellcheck disable=SC2046,SC2086 # one rule per word
+      promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" $(acl_rules + $acl_missing) || return 1
     fi
   done
   local addr
