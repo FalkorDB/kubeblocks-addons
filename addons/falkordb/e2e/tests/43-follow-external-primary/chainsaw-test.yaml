@@ -22,8 +22,9 @@ spec:
     standalone topology, which has no Sentinels, checks the same without them.
     Switching the follower to
     REPLICATION_MODE=fenced checks that it then keeps its data and still takes
-    no writes, with nothing to follow. The falkordb-promote operation then
-    makes the fenced cluster's role holder a writable primary that its
+    no writes, with nothing to follow. With the source fenced too, so its
+    Sentinels forget the follower's pods, the falkordb-promote operation then
+    makes the fenced cluster's role holder a writable primary that its own
     Sentinels monitor, and taking REPLICATION_MODE away keeps it one.
   steps:
     - name: create the source cluster
@@ -388,6 +389,30 @@ spec:
         - script:
             content: |
               . "$E2E_LIB_DIR/falkordb.sh"
+
+              # A source that still runs is fenced first, as it has to be in
+              # earnest: its Sentinels know the follower's pods as replicas of
+              # their master, and would turn a promoted one back into one.
+              # Each fenced pod asks them to forget the source when it starts.
+              kubectl patch cluster -n "$NAMESPACE" fdb-src --type=json -p \
+                '[{"op":"add","path":"/spec/componentSpecs/0/env","value":[{"name":"REPLICATION_MODE","value":"fenced"}]}]'
+              source_fenced() {
+                local master_host
+                master_host="$(fdb_cli "$NAMESPACE" "$1" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                [ "$master_host" = fenced.invalid ]
+              }
+              for pod in $(fdb_pods "$NAMESPACE" fdb-src falkordb); do
+                fdb_retry "$pod to restart fenced" source_fenced "$pod" || exit 1
+              done
+              source_sentinels_forgot() {
+                local sentinel count
+                for sentinel in $(fdb_pods "$NAMESPACE" fdb-src falkordb-sent); do
+                  count="$(fdb_sentinel_master_count "$NAMESPACE" "$sentinel")" || return 1
+                  [ "$count" -eq 0 ] || return 1
+                done
+              }
+              fdb_retry "the source's Sentinels to forget it" source_sentinels_forgot || exit 1
 
               kubectl apply -n "$NAMESPACE" -f - <<'EOF'
               apiVersion: operations.kubeblocks.io/v1alpha1

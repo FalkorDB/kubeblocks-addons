@@ -1622,7 +1622,10 @@ topologies; sharded clusters don't support it.
 
 To give a fenced cluster a primary of its own again, run the
 `falkordb-promote` operation, then take `REPLICATION_MODE` and the
-`REPLICATION_SOURCE_*` variables away:
+`REPLICATION_SOURCE_*` variables away. If the source still runs, fence it
+first: its Sentinels know this cluster's pods as replicas of their primary,
+and turn a promoted pod back into one whenever they can log in to it. Each
+pod of a fenced source asks its Sentinels to forget the source as it starts.
 
 ```yaml
 apiVersion: operations.kubeblocks.io/v1alpha1
