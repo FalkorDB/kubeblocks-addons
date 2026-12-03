@@ -375,6 +375,14 @@ Describe 'register_to_sentinel.sh'
       The status should be success
       The output should eq ""
     End
+
+    # register_to_sentinel calls it with tracing off, before it sends auth-pass
+    It 'leaves tracing off when the caller turned it off'
+      redis-cli() { printf '%s\n' down-after-milliseconds 5000; }
+      traced_after() { set +x; query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb" >/dev/null; case $- in *x*) echo on ;; *) echo off ;; esac; }
+      When call traced_after
+      The output should eq "off"
+    End
   End
 
   Describe 'resolve_sentinel_down_after_ms()'
@@ -405,13 +413,21 @@ Describe 'register_to_sentinel.sh'
       "-5"
       "2.5"
       "030000"
+      "2147483648"
+      "99999999999999999999"
     End
 
-    It "ignores SENTINEL_DOWN_AFTER_MILLISECONDS=$1, not a positive integer"
+    It "ignores SENTINEL_DOWN_AFTER_MILLISECONDS=$1, not a positive integer of at most 2^31-1"
       SENTINEL_DOWN_AFTER_MILLISECONDS="$1"
       When call resolve_sentinel_down_after_ms
       The output should eq "30000"
       The stderr should include "ignoring down-after-milliseconds '$1'"
+    End
+
+    It 'accepts the largest value, 2147483647'
+      SENTINEL_DOWN_AFTER_MILLISECONDS=2147483647
+      When call resolve_sentinel_down_after_ms
+      The output should eq "2147483647"
     End
   End
 
@@ -474,6 +490,31 @@ Describe 'register_to_sentinel.sh'
       When call construct_sentinel_sub_command "auth-pass" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
       The output should eq "SENTINEL set redis-redis auth-pass $REDIS_SENTINEL_PASSWORD"
+    End
+  End
+
+  Describe 'register_to_sentinel() for a master sentinel already monitors'
+    check_connectivity() { return 0; }
+    execute_sentinel_sub_command() { echo "Command:$3"; return 0; }
+    get_master_addr_by_name() { printf 'fdb-falkordb-0.fdb-falkordb-headless.test.svc\n6379\n'; }
+    After 'unset SENTINEL_DOWN_AFTER_MILLISECONDS'
+
+    # A database created with 5000 keeps it when it is registered again.
+    It 'keeps the down-after-milliseconds that sentinel has'
+      query_sentinel_down_after_ms() { echo "5000"; }
+      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
+      When call register_to_sentinel "sent-0" "fdb-falkordb" "fdb-falkordb-0.fdb-falkordb-headless.test.svc" "6379"
+      The status should be success
+      The output should include "Command:SENTINEL set fdb-falkordb down-after-milliseconds 5000"
+      The output should not include "Command:SENTINEL monitor"
+    End
+
+    It 'sets the configured value when sentinel reports none'
+      query_sentinel_down_after_ms() { :; }
+      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
+      When call register_to_sentinel "sent-0" "fdb-falkordb" "fdb-falkordb-0.fdb-falkordb-headless.test.svc" "6379"
+      The status should be success
+      The output should include "Command:SENTINEL set fdb-falkordb down-after-milliseconds 30000"
     End
   End
 

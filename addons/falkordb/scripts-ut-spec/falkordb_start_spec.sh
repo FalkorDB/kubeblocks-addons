@@ -1517,6 +1517,11 @@ Describe "FalkorDB Start Bash Script Tests"
       The output should eq "30000"
     End
 
+    It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS above 2^31-1"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=99999999999999999999; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "30000"
+    End
+
     It "does not wait without sentinel"
       unset SENTINEL_COMPONENT_NAME
       get_sentinel_primary_flags() { echo "master,failover_in_progress"; }

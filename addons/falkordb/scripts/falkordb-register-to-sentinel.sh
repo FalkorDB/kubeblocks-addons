@@ -140,18 +140,19 @@ parse_redis_primary_announce_addr() {
 
 # Prints the down-after-milliseconds to register: sentinel_down_after_ms when it
 # was set (from a peer), else SENTINEL_DOWN_AFTER_MILLISECONDS, else the default.
-# A value that is not a positive integer is ignored with a warning.
+# A value that is not a positive integer of at most 2147483647 (2^31-1) is
+# ignored with a warning.
 resolve_sentinel_down_after_ms() {
   local candidate
   for candidate in "$sentinel_down_after_ms" "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}"; do
     if is_empty "$candidate"; then
       continue
     fi
-    if [[ "$candidate" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ "$candidate" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$candidate" -le 2147483647 ]; then
       echo "$candidate"
       return 0
     fi
-    echo "Warning: ignoring down-after-milliseconds '$candidate', not a positive integer" >&2
+    echo "Warning: ignoring down-after-milliseconds '$candidate', not a positive integer of at most 2147483647" >&2
   done
   echo "$default_sentinel_down_after_ms"
 }
@@ -284,6 +285,13 @@ register_to_sentinel() {
     call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_monitor_cmd" || exit 1
   else
     echo "Sentinel is already monitoring $master_name at $master_addr. Skipping monitor registration."
+    # Re-registering must not change the failover time a database already
+    # has, which may be another value than the chart's current default.
+    local existing_down_after_ms
+    existing_down_after_ms=$(query_sentinel_down_after_ms "$sentinel_host" "$master_name")
+    if ! is_empty "$existing_down_after_ms"; then
+      local sentinel_down_after_ms="$existing_down_after_ms"
+    fi
   fi
   #configure the FalkorDB primary with Sentinel
   sentinel_configure_commands=("down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
@@ -422,9 +430,11 @@ query_sentinel_down_after_ms() {
   local sentinel_host=$1
   local master_name=$2
   local sentinel_port=${SENTINEL_SERVICE_PORT:-26379}
-  local output="" value
-  # the password is an argument, so it is not traced
-  unset_xtrace_when_ut_mode_false
+  local output="" value xtrace_was_on=false
+  # The password is an argument, so it is not traced. The caller may already
+  # have tracing off (register_to_sentinel does), so it is restored, not forced on.
+  case $- in *x*) xtrace_was_on=true ;; esac
+  set +x
   # REDIS_CLI_TLS_CMD holds several flags, so it is split on purpose.
   # shellcheck disable=SC2086
   if is_empty "$SENTINEL_PASSWORD"; then
@@ -432,7 +442,7 @@ query_sentinel_down_after_ms() {
   else
     output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" --no-auth-warning SENTINEL master "$master_name" 2>/dev/null) || output=""
   fi
-  set_xtrace_when_ut_mode_false
+  if [ "$xtrace_was_on" = true ]; then set -x; fi
   value=$(echo "${output//$'\r'/}" | sed -n '/^down-after-milliseconds$/{n;p;q;}')
   if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ]; then
     echo "$value"

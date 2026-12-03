@@ -347,7 +347,8 @@ policyRules:
 
 {{/*
 Sentinel's down-after-milliseconds for replication databases, checked to be a
-positive integer so that a typo fails the install instead of every database.
+positive integer of at most 2147483647 (the scripts add it to timestamps in
+signed arithmetic), so that a typo fails the install instead of every database.
 */}}
 {{- define "falkordb.sentinelDownAfterMilliseconds" -}}
 {{- $raw := .Values.sentinelDownAfterMilliseconds -}}
@@ -356,8 +357,8 @@ positive integer so that a typo fails the install instead of every database.
 {{- if and (kindIs "float64" $raw) (eq $raw (floor $raw)) -}}
 {{- $v = $raw | int64 | toString -}}
 {{- end -}}
-{{- if not (regexMatch "^[1-9][0-9]*$" $v) -}}
-{{- fail (printf "sentinelDownAfterMilliseconds must be a positive integer, got %q" $v) -}}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,9}$" $v)) (gt (int64 $v) 2147483647) -}}
+{{- fail (printf "sentinelDownAfterMilliseconds must be a positive integer of at most 2147483647, got %q" $v) -}}
 {{- end -}}
 {{- $v -}}
 {{- end -}}

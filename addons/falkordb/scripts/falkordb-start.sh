@@ -37,7 +37,8 @@ retry_delay_second=2
 # passed as SENTINEL_DOWN_AFTER_MILLISECONDS), is used until one comes. Setting
 # sentinel_failover_wait_ms overrides it.
 default_down_after_ms=30000
-if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]*$ ]]; then
+# at most 2^31-1: it is added to timestamps in signed arithmetic
+if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_DOWN_AFTER_MILLISECONDS" -le 2147483647 ]; then
   default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
 fi
 sentinel_failover_wait_ms=""

@@ -495,6 +495,11 @@ master_host:redis-master"
         When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=abc; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
         The output should eq "30000"
       End
+
+      It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS above 2^31-1"
+        When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483648; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
+        The output should eq "30000"
+      End
     End
 
     Context "sentinel_may_be_failing_over()"

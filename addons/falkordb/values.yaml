@@ -160,7 +160,7 @@ enableMetrics: true
 ## primary that is really gone (a lost node) about 25 s later than 5 s would.
 ## Applies to databases created after it is set: an existing database keeps the
 ## value its sentinels have, and a sentinel that joins or is rebuilt copies it
-## from its peers. Must be a positive integer.
+## from its peers. Must be a positive integer of at most 2147483647.
 sentinelDownAfterMilliseconds: 30000
 
 # Declare the ComponentDefinition preTerminate action that drains a shard before

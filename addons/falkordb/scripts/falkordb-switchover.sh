@@ -30,7 +30,8 @@ redis_service_port=${SERVICE_PORT:-6379}
 # is used when it cannot be. The pause ends as soon as the old primary is demoted,
 # so this only bounds it.
 default_down_after_ms=30000
-if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]*$ ]]; then
+# at most 2^31-1: it is added to timestamps in signed arithmetic
+if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_DOWN_AFTER_MILLISECONDS" -le 2147483647 ]; then
   default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
 fi
 write_pause_ms=""
