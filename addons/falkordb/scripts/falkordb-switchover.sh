@@ -25,9 +25,14 @@ declare -A ORIGINAL_PRIORITIES
 redis_service_port=${SERVICE_PORT:-6379}
 # Writes on the old primary stay paused for no longer than sentinel's node-down
 # timeout, down-after-milliseconds: in an HA setup a longer pause is downtime.
-# It is read from sentinel, and this, the value the addon registers, is used
-# when it cannot be.
-default_down_after_ms=5000
+# It is read from sentinel, and this, the value the addon registers (the chart
+# value sentinelDownAfterMilliseconds, passed as SENTINEL_DOWN_AFTER_MILLISECONDS),
+# is used when it cannot be. The pause ends as soon as the old primary is demoted,
+# so this only bounds it.
+default_down_after_ms=30000
+if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]*$ ]]; then
+  default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
+fi
 write_pause_ms=""
 # when the pause ends (in ms since the epoch), while writes are paused
 fence_deadline_ms=""

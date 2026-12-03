@@ -130,6 +130,9 @@ Describe 'register_to_sentinel.sh'
       echo "mocked register_to_sentinel $@"
     }
 
+    # peers report no down-after-milliseconds unless a test says otherwise
+    query_sentinel_down_after_ms() { :; }
+
     # sent-0 was failed over away from the min-lex pod: its peers monitor fdb-falkordb-1.
     query_sentinel_master_addr() {
       case "$1" in
@@ -147,7 +150,7 @@ Describe 'register_to_sentinel.sh'
       unset REDIS_ADVERTISED_PORT REDIS_LB_ADVERTISED_PORT REDIS_HOST_NETWORK_PORT CUSTOM_SENTINEL_MASTER_NAME CURRENT_POD_NAME
     }
     Before 'rebuild_setup'
-    After 'unset REBUILD_SENTINEL_POD_NAME CUSTOM_SENTINEL_MASTER_NAME CURRENT_POD_NAME'
+    After 'unset REBUILD_SENTINEL_POD_NAME CUSTOM_SENTINEL_MASTER_NAME CURRENT_POD_NAME; sentinel_down_after_ms=""'
 
     It 'registers only the rebuilt sentinel, with the master its peers monitor'
       When call register_to_sentinel_wrapper
@@ -248,6 +251,42 @@ Describe 'register_to_sentinel.sh'
       The stdout should not include "mocked register_to_sentinel"
     End
 
+    # A database keeps the down-after-milliseconds it was created with, even
+    # after the chart default changes, so the rebuilt sentinel copies it.
+    It 'registers the rebuilt sentinel with the down-after-milliseconds its peers have'
+      query_sentinel_down_after_ms() {
+        case "$1" in
+          fdb-falkordb-sent-0.*) echo "5000" ;;
+        esac
+      }
+      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
+      When call register_to_sentinel_wrapper
+      The status should be success
+      The stdout should include "using the down-after-milliseconds its peers have: 5000"
+      The variable sentinel_down_after_ms should eq "5000"
+    End
+
+    It 'never takes the down-after-milliseconds from the rebuilt sentinel itself'
+      query_sentinel_down_after_ms() {
+        case "$1" in
+          fdb-falkordb-sent-2.*) echo "1234" ;;
+          fdb-falkordb-sent-1.*) echo "5000" ;;
+        esac
+      }
+      SENTINEL_POD_FQDN_LIST="fdb-falkordb-sent-2.fdb-falkordb-sent-headless.test.svc,fdb-falkordb-sent-0.fdb-falkordb-sent-headless.test.svc,fdb-falkordb-sent-1.fdb-falkordb-sent-headless.test.svc"
+      When call register_to_sentinel_wrapper
+      The status should be success
+      The stdout should include "using the down-after-milliseconds its peers have: 5000"
+      The variable sentinel_down_after_ms should eq "5000"
+    End
+
+    It 'keeps the configured down-after-milliseconds when no peer reports one'
+      When call register_to_sentinel_wrapper
+      The status should be success
+      The stdout should not include "its peers have"
+      The variable sentinel_down_after_ms should eq ""
+    End
+
     It 'fails when the rebuilt sentinel is not in SENTINEL_POD_FQDN_LIST'
       REBUILD_SENTINEL_POD_NAME='fdb-falkordb-sent-9'
       When call register_to_sentinel_wrapper
@@ -310,6 +349,72 @@ Describe 'register_to_sentinel.sh'
     End
   End
 
+  Describe 'query_sentinel_down_after_ms()'
+    After 'unset SENTINEL_PASSWORD; rm -f ./redis-cli-args.log'
+
+    It 'prints the down-after-milliseconds from the SENTINEL master reply'
+      SENTINEL_PASSWORD="s3cret"
+      redis-cli() { echo "$*" > ./redis-cli-args.log; printf '%s\r\n' name fdb-falkordb flags master down-after-milliseconds 5000 num-slaves 1; }
+      When call query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb"
+      The status should be success
+      The output should eq "5000"
+      The contents of file "./redis-cli-args.log" should include "-a s3cret"
+      The contents of file "./redis-cli-args.log" should include "SENTINEL master fdb-falkordb"
+    End
+
+    It 'prints nothing when the sentinel does not monitor the master'
+      redis-cli() { echo "ERR No such master with that name"; }
+      When call query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb"
+      The status should be success
+      The output should eq ""
+    End
+
+    It 'prints nothing when the sentinel cannot be reached'
+      redis-cli() { echo "Could not connect" >&2; return 1; }
+      When call query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb"
+      The status should be success
+      The output should eq ""
+    End
+  End
+
+  Describe 'resolve_sentinel_down_after_ms()'
+    After 'unset SENTINEL_DOWN_AFTER_MILLISECONDS; sentinel_down_after_ms=""'
+
+    It 'defaults to 30000'
+      unset SENTINEL_DOWN_AFTER_MILLISECONDS
+      When call resolve_sentinel_down_after_ms
+      The output should eq "30000"
+    End
+
+    It 'uses SENTINEL_DOWN_AFTER_MILLISECONDS'
+      SENTINEL_DOWN_AFTER_MILLISECONDS=45000
+      When call resolve_sentinel_down_after_ms
+      The output should eq "45000"
+    End
+
+    It 'prefers the value taken from a peer'
+      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
+      sentinel_down_after_ms=5000
+      When call resolve_sentinel_down_after_ms
+      The output should eq "5000"
+    End
+
+    Parameters
+      "abc"
+      "0"
+      "-5"
+      "2.5"
+      "030000"
+    End
+
+    It "ignores SENTINEL_DOWN_AFTER_MILLISECONDS=$1, not a positive integer"
+      SENTINEL_DOWN_AFTER_MILLISECONDS="$1"
+      When call resolve_sentinel_down_after_ms
+      The output should eq "30000"
+      The stderr should include "ignoring down-after-milliseconds '$1'"
+    End
+  End
+
   # The ops pod has no /data, so fixed pod IP mode has to come from the env.
   Describe 'fixed pod ip mode detection'
     It 'honours FIXED_POD_IP_ENABLED without /data/.fixed_pod_ip_enabled'
@@ -335,7 +440,14 @@ Describe 'register_to_sentinel.sh'
     It 'constructs the sentinel down-after-milliseconds sub command correctly'
       When call construct_sentinel_sub_command "down-after-milliseconds" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL set redis-redis down-after-milliseconds 5000"
+      The output should eq "SENTINEL set redis-redis down-after-milliseconds 30000"
+    End
+
+    It 'constructs the down-after-milliseconds sub command from SENTINEL_DOWN_AFTER_MILLISECONDS'
+      SENTINEL_DOWN_AFTER_MILLISECONDS=12000
+      When call construct_sentinel_sub_command "down-after-milliseconds" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
+      The status should be success
+      The output should eq "SENTINEL set redis-redis down-after-milliseconds 12000"
     End
 
     It 'constructs the sentinel failover-timeout sub command correctly'
@@ -393,7 +505,7 @@ Describe 'register_to_sentinel.sh'
       When call register_to_sentinel $sentinel_host $master_name $redis_primary_host $redis_primary_port
       The status should be success
       The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL monitor redis-redis redis-redis-0.redis-redis.default.svc.cluster.local 6379 2"
-      The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis down-after-milliseconds 5000 executed successfully."
+      The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis down-after-milliseconds 30000 executed successfully."
       The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis failover-timeout 60000"
       The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis parallel-syncs 1"
       The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis auth-user"

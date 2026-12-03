@@ -473,6 +473,30 @@ master_host:redis-master"
       End
     End
 
+    Context "get_sentinel_down_after_ms()"
+      It "prints the down-after-milliseconds the first sentinel that answers has"
+        redis_config_get() { [ "$1" = "sentinel2" ] && printf '%s\r\n' name redis flags master down-after-milliseconds 5000; }
+        When call get_sentinel_down_after_ms
+        The output should eq "5000"
+      End
+
+      It "falls back to 30000 when no sentinel can be asked"
+        redis_config_get() { return 1; }
+        When call get_sentinel_down_after_ms
+        The output should eq "30000"
+      End
+
+      It "falls back to SENTINEL_DOWN_AFTER_MILLISECONDS when it is set"
+        When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=12000; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
+        The output should eq "12000"
+      End
+
+      It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS that is not a positive integer"
+        When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=abc; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
+        The output should eq "30000"
+      End
+    End
+
     Context "sentinel_may_be_failing_over()"
       It "is true while a sentinel marks the failover in progress"
         redis_config_get() { if [ "$1" = "sentinel2" ]; then printf '%s\n' name redis flags "master,failover_in_progress"; else printf '%s\n' name redis flags master; fi; }
@@ -588,6 +612,32 @@ master_host:redis-master"
         The stdout should not include "failover"
         The stdout should include "cmd redis1: CLIENT UNPAUSE"
         The stderr should include "did not catch up within 5000 ms"
+      End
+
+      # 30 s only bounds the pause: it ends once the old primary is demoted,
+      # so a normal switchover pauses writes no longer than with 5 s.
+      It "ends a 30 s pause as soon as the old primary is demoted"
+        failover_started=""
+        get_sentinel_down_after_ms() { echo 30000; }
+        sentinel_may_be_failing_over() { return 0; }
+        # sentinel reports the new primary 2 s after the failover was asked for
+        execute_sentinel_failover() { failover_started=$fake_now_ms; echo "failover"; return 0; }
+        get_sentinel_master_addr() {
+          if [ -n "$failover_started" ] && [ "$fake_now_ms" -ge $((failover_started + 2000)) ]; then echo "redis2 6379"; else echo "redis1 6379"; fi
+        }
+        execute_sub_command() {
+          case "$4" in
+            "CLIENT PAUSE"*) paused_at=$fake_now_ms ;;
+            "CLIENT UNPAUSE") echo "unpaused after $((fake_now_ms - paused_at)) ms" ;;
+          esac
+          echo "cmd $1: $4"
+          return 0
+        }
+        When call failover_with_writes_paused "redis1"
+        The status should be success
+        The line 1 of stdout should eq "cmd redis1: CLIENT PAUSE 30000 WRITE"
+        The stdout should match pattern "*unpaused after 2??? ms*"
+        The stderr should not include "has not switched"
       End
 
       It "pauses writes for the down-after-milliseconds sentinel has"

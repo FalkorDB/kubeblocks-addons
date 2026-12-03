@@ -92,10 +92,11 @@ spec:
               fdb_cli "$NAMESPACE" "$old_primary" CONFIG REWRITE >/dev/null
               fdb_crash_server "$NAMESPACE" "$old_primary"
 
-              # The kubelet restarts the container in a second or two, sooner
-              # than sentinel's down-after-milliseconds (5 s), so sentinel may
-              # or may not have failed it over. Either way exactly one pod may
-              # be the primary: the one sentinel names, and the label with it.
+              # The kubelet restarts the container in a second or two, well
+              # within sentinel's down-after-milliseconds (30 s by default), so
+              # sentinel should not fail it over; a slow restart still may.
+              # Either way exactly one pod may be the primary: the one sentinel
+              # names, and the label with it.
               fdb_retry "the roles to settle" \
                 fdb_assert_role_counts "$NAMESPACE" fdb-restart falkordb 1 1
               fdb_retry "the primary label to follow sentinel" \

@@ -152,6 +152,17 @@ clusterDomain: "cluster.local"
 
 enableMetrics: true
 
+## Sentinel's down-after-milliseconds for replication (Sentinel) databases: how
+## long a primary must stay unreachable before Sentinel fails it over. A primary
+## that restarts (a crashed or killed container) is back in about 5 s; with a
+## shorter value Sentinel fails it over just after it restarted and took writes,
+## and those writes are lost. 30 s rides that out, at the cost of failing over a
+## primary that is really gone (a lost node) about 25 s later than 5 s would.
+## Applies to databases created after it is set: an existing database keeps the
+## value its sentinels have, and a sentinel that joins or is rebuilt copies it
+## from its peers. Must be a positive integer.
+sentinelDownAfterMilliseconds: 30000
+
 # Declare the ComponentDefinition preTerminate action that drains a shard before
 # it leaves the FalkorDB Cluster. KubeBlocks 1.1 and later drain through the
 # ShardingDefinition shardRemove hook instead, and declaring preTerminate there

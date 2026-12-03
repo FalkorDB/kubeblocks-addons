@@ -127,8 +127,9 @@ spec:
             content: |
               . "$E2E_LIB_DIR/falkordb.sh"
 
-              # The old primary refuses writes for at most down-after-milliseconds
-              # (5 s) while it hands over; then the role probe (every 3 s) moves
+              # The old primary refuses writes while it hands over, until sentinel
+              # has switched and it is demoted (down-after-milliseconds, 30 s by
+              # default, only bounds that); then the role probe (every 3 s) moves
               # the label and the Service follows. Anything it acknowledged has to
               # be on the new primary.
               fdb_check_writer "$NAMESPACE" fdb-switch falkordb 15

@@ -137,6 +137,13 @@ spec:
           valueFrom:
             envRef:
               envName: REDIS_HOST_NETWORK_PORT
+        ## absent on databases created by charts older than 1.8.6; a rebuilt sentinel
+        ## takes its peers' value first either way
+        - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_DOWN_AFTER_MILLISECONDS
   parametersSchema:
     openAPIV3Schema:
       properties:

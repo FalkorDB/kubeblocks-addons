@@ -33,9 +33,13 @@ retry_delay_second=2
 # The start waits for a sentinel failing this pod over (see build_replicaof_config)
 # for no longer than sentinel's node-down timeout, down-after-milliseconds: past
 # that, an HA setup is in downtime. It is read from sentinel's replies, and this,
-# the value the addon registers, is used until one comes. Setting
+# the value the addon registers (the chart value sentinelDownAfterMilliseconds,
+# passed as SENTINEL_DOWN_AFTER_MILLISECONDS), is used until one comes. Setting
 # sentinel_failover_wait_ms overrides it.
-default_down_after_ms=5000
+default_down_after_ms=30000
+if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]*$ ]]; then
+  default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
+fi
 sentinel_failover_wait_ms=""
 sentinel_failover_wait_delay_ms=1000
 # Each round asks every sentinel at once, each for at most this long, so one

@@ -128,7 +128,8 @@ spec:
               . "$E2E_LIB_DIR/falkordb.sh"
 
               # The deleted primary hands over in its preStop, with writes paused
-              # for down-after-milliseconds (5 s) at most, instead of keeping
+              # until the new primary takes over (bounded by down-after-milliseconds,
+              # 30 s by default, and by the preStop's 15 s), instead of keeping
               # writes stopped until it is killed and Sentinel notices. It must
               # not come back as a second primary that acknowledges writes the
               # new one never gets.

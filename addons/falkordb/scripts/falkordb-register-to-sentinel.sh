@@ -27,6 +27,14 @@ test || __() {
 # Set by the falkordb-register-to-sentinel OpsDefinition after a sentinel pod was
 # rebuilt: only that sentinel is registered, the others already monitor the master.
 REBUILD_SENTINEL_POD_NAME=${REBUILD_SENTINEL_POD_NAME:-""}
+# Sentinel's down-after-milliseconds, the time a primary must stay unreachable
+# before it is failed over, comes from the chart value
+# sentinelDownAfterMilliseconds. 30 s rides out a primary that restarts (it is
+# back in about 5 s): with a shorter time sentinel fails over a primary that has
+# already restarted and taken writes, and those writes are lost. A rebuilt
+# sentinel takes the value its peers have instead (see register_to_rebuilt_sentinel).
+default_sentinel_down_after_ms=30000
+sentinel_down_after_ms=""
 redis_announce_host_value=""
 redis_announce_port_value=""
 redis_default_service_port=${SERVICE_PORT:-6379}
@@ -130,6 +138,24 @@ parse_redis_primary_announce_addr() {
   fi
 }
 
+# Prints the down-after-milliseconds to register: sentinel_down_after_ms when it
+# was set (from a peer), else SENTINEL_DOWN_AFTER_MILLISECONDS, else the default.
+# A value that is not a positive integer is ignored with a warning.
+resolve_sentinel_down_after_ms() {
+  local candidate
+  for candidate in "$sentinel_down_after_ms" "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}"; do
+    if is_empty "$candidate"; then
+      continue
+    fi
+    if [[ "$candidate" =~ ^[1-9][0-9]*$ ]]; then
+      echo "$candidate"
+      return 0
+    fi
+    echo "Warning: ignoring down-after-milliseconds '$candidate', not a positive integer" >&2
+  done
+  echo "$default_sentinel_down_after_ms"
+}
+
 construct_sentinel_sub_command() {
   local command=$1
   local master_name=$2
@@ -141,7 +167,7 @@ construct_sentinel_sub_command() {
       echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
       ;;
     "down-after-milliseconds")
-      echo "SENTINEL set $master_name down-after-milliseconds 5000"
+      echo "SENTINEL set $master_name down-after-milliseconds $(resolve_sentinel_down_after_ms)"
       ;;
     "failover-timeout")
       echo "SENTINEL set $master_name failover-timeout 60000"
@@ -389,6 +415,49 @@ query_sentinel_master_addr() {
   echo "$host $port"
 }
 
+# usage: query_sentinel_down_after_ms <sentinel_host> <master_name>
+# Prints the down-after-milliseconds the sentinel has for the master, and
+# nothing when it cannot be asked or does not monitor it.
+query_sentinel_down_after_ms() {
+  local sentinel_host=$1
+  local master_name=$2
+  local sentinel_port=${SENTINEL_SERVICE_PORT:-26379}
+  local output="" value
+  # the password is an argument, so it is not traced
+  unset_xtrace_when_ut_mode_false
+  # REDIS_CLI_TLS_CMD holds several flags, so it is split on purpose.
+  # shellcheck disable=SC2086
+  if is_empty "$SENTINEL_PASSWORD"; then
+    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" SENTINEL master "$master_name" 2>/dev/null) || output=""
+  else
+    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" --no-auth-warning SENTINEL master "$master_name" 2>/dev/null) || output=""
+  fi
+  set_xtrace_when_ut_mode_false
+  value=$(echo "${output//$'\r'/}" | sed -n '/^down-after-milliseconds$/{n;p;q;}')
+  if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ]; then
+    echo "$value"
+  fi
+}
+
+# The down-after-milliseconds of the first established sentinel that has one.
+# A deployment keeps the value it was created with, even after the chart's
+# default changes, so a rebuilt sentinel must not get a different one.
+down_after_ms_from_peers() {
+  local rebuilt_sentinel_pod_fqdn=$1
+  local peer value
+  for peer in "${sentinel_pod_fqdn_list[@]}"; do
+    if equals "$peer" "$rebuilt_sentinel_pod_fqdn"; then
+      continue
+    fi
+    value=$(query_sentinel_down_after_ms "$peer" "$master_name")
+    if ! is_empty "$value"; then
+      echo "$value"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # The master as the established sentinels see it now. After a failover this is no
 # longer the lexicographically smallest pod that postProvision registers, and a
 # rebuilt sentinel pointed at a replica would never agree with its peers.
@@ -439,6 +508,11 @@ register_to_rebuilt_sentinel() {
       local master_host="${master_addr% *}"
       local master_port="${master_addr#* }"
       echo "register to rebuilt sentinel:$rebuilt_sentinel_pod_fqdn with the master its peers monitor: redis_primary_host=$master_host, redis_primary_port=$master_port"
+      local peer_down_after_ms
+      if peer_down_after_ms=$(down_after_ms_from_peers "$rebuilt_sentinel_pod_fqdn"); then
+        sentinel_down_after_ms="$peer_down_after_ms"
+        echo "using the down-after-milliseconds its peers have: $sentinel_down_after_ms"
+      fi
       register_to_sentinel "$rebuilt_sentinel_pod_fqdn" "$master_name" "$master_host" "$master_port"
       return $?
       ;;

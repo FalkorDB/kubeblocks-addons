@@ -1499,12 +1499,22 @@ Describe "FalkorDB Start Bash Script Tests"
       The stdout should include "still failing over this pod after 2000 ms, its down-after-milliseconds"
     End
 
-    It "waits the registered 5 s until a sentinel says otherwise"
+    It "waits the registered 30 s until a sentinel says otherwise"
       sentinel_failover_wait_ms=""
       get_sentinel_primary_flags() { echo "master,failover_in_progress"; }
       When run wait_while_sentinel_fails_over_current_pod
       The status should be failure
-      The stdout should include "still failing over this pod after 5000 ms"
+      The stdout should include "still failing over this pod after 30000 ms"
+    End
+
+    It "takes the registered value from SENTINEL_DOWN_AFTER_MILLISECONDS"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=12000; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "12000"
+    End
+
+    It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS that is not a positive integer"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=0; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "30000"
     End
 
     It "does not wait without sentinel"

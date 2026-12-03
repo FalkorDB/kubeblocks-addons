@@ -344,3 +344,20 @@ policyRules:
   - get
   - list
 {{- end -}}
+
+{{/*
+Sentinel's down-after-milliseconds for replication databases, checked to be a
+positive integer so that a typo fails the install instead of every database.
+*/}}
+{{- define "falkordb.sentinelDownAfterMilliseconds" -}}
+{{- $raw := .Values.sentinelDownAfterMilliseconds -}}
+{{- $v := toString $raw -}}
+{{- /* YAML numbers arrive as float64, which print as 1e+07 when large */ -}}
+{{- if and (kindIs "float64" $raw) (eq $raw (floor $raw)) -}}
+{{- $v = $raw | int64 | toString -}}
+{{- end -}}
+{{- if not (regexMatch "^[1-9][0-9]*$" $v) -}}
+{{- fail (printf "sentinelDownAfterMilliseconds must be a positive integer, got %q" $v) -}}
+{{- end -}}
+{{- $v -}}
+{{- end -}}

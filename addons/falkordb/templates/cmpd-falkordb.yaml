@@ -298,6 +298,10 @@ spec:
           optional: true
     - name: TLS_MOUNT_PATH
       value: {{ $.Values.tlsMountPath }}
+    ## sentinel's down-after-milliseconds registered for a new database, and the
+    ## fallback the start and switchover scripts use when sentinel cannot be asked
+    - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+      value: {{ include "falkordb.sentinelDownAfterMilliseconds" $ | quote }}
   lifecycleActions:
     roleProbe:
       periodSeconds: 3
