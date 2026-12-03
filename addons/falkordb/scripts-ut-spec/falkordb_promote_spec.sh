@@ -447,7 +447,7 @@ Describe "falkordb-promote.sh"
     # The real one, not the mock above, in a shell of its own.
     real_promote_cli() { sed -n '/^promote_cli() {/,/^}/p' ../scripts/falkordb-promote.sh; }
 
-    It "never switches tracing on, so a reply read with 2>&1 stays clean"
+    It "never switches tracing on"
       run_real() {
         PROMOTE_CLI="$(real_promote_cli)" bash -c '
           set +x
@@ -458,8 +458,8 @@ Describe "falkordb-promote.sh"
           timeout() { shift; echo OK; }
           eval "$PROMOTE_CLI"
           REDIS_DEFAULT_PASSWORD=s3cret
-          first=$(promote_cli h REPLICAOF NO ONE 2>&1)
-          second=$(promote_cli h REPLICAOF NO ONE 2>&1)
+          first=$(promote_cli h REPLICAOF NO ONE)
+          second=$(promote_cli h REPLICAOF NO ONE)
           case "$-" in *x*) tracing=on ;; *) tracing=off ;; esac
           printf "%s|%s|%s" "$first" "$second" "$tracing"
         '
@@ -468,19 +468,36 @@ Describe "falkordb-promote.sh"
       The output should eq "OK|OK|off"
     End
 
-    It "keeps tracing on when it was"
+    It "keeps trace lines out of the reply, and tracing on, when it was on"
       run_traced() {
         PROMOTE_CLI="$(real_promote_cli)" bash -c '
           is_empty() { [ -z "$1" ]; }
           timeout() { shift; echo OK; }
           eval "$PROMOTE_CLI"
           set -x
-          promote_cli h PING >/dev/null 2>&1
-          case "$-" in *x*) echo on ;; *) echo off ;; esac
+          reply=$(promote_cli h PING)
+          case "$-" in *x*) tracing=on ;; *) tracing=off ;; esac
+          set +x
+          printf "%s|%s" "$reply" "$tracing"
         ' 2>/dev/null
       }
       When call run_traced
-      The output should eq "on"
+      The output should eq "OK|on"
+    End
+
+    It "prints what redis-cli says on stderr, such as a failed connection, as the reply"
+      run_refused() {
+        PROMOTE_CLI="$(real_promote_cli)" bash -c '
+          is_empty() { [ -z "$1" ]; }
+          timeout() { echo "Could not connect to Redis at h:6379: Connection refused" >&2; return 1; }
+          eval "$PROMOTE_CLI"
+          reply=$(promote_cli h PING) || echo "exit $?"
+          printf "%s" "$reply"
+        ' 2>/dev/null
+      }
+      When call run_refused
+      The output should eq "exit 1
+Could not connect to Redis at h:6379: Connection refused"
     End
   End
 

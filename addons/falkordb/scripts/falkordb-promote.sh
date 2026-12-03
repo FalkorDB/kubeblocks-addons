@@ -36,20 +36,22 @@ load_common_library() {
 }
 
 # promote_cli <host> <redis-cli args...>: the password travels in REDISCLI_AUTH,
-# never on the command line, and none is sent when there is none.
+# never on the command line, and none is sent when there is none. It prints
+# redis-cli's reply and its own messages, such as "Could not connect", on
+# stdout; read it without 2>&1, so a trace line bash writes to stderr when
+# tracing is on can't land in the reply.
 promote_cli() {
   local host="$1" status=0 tracing=false
   shift
   # xtrace would print the password with the assignment. It is put back as it
-  # was, not switched on: callers read the reply with 2>&1, and a trace line
-  # such as "++ return 0" would land in it.
+  # was, not switched on.
   [[ $- == *x* ]] && tracing=true
   set +x
   # shellcheck disable=SC2086 # REDIS_CLI_TLS_CMD holds several flags
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    (unset REDISCLI_AUTH; timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@") || status=$?
+    (unset REDISCLI_AUTH; timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@" 2>&1) || status=$?
   else
-    REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@" || status=$?
+    REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@" 2>&1 || status=$?
   fi
   if $tracing; then set -x; fi
   return "$status"
@@ -73,7 +75,7 @@ info_field() {
 acl_lacks_replicaof() {
   local account commands command status=0
   acl_missing=""
-  account=$(promote_cli "$1" ACL GETUSER "$2" 2>&1) || status=$?
+  account=$(promote_cli "$1" ACL GETUSER "$2") || status=$?
   account=$(printf '%s' "$account" | tr -d '\r')
   if [ "$status" -ne 0 ] || is_error_reply "$account"; then
     echo "Error: can't read the $2 account on $1 (exit $status): ${account:-no reply}." >&2
@@ -122,7 +124,7 @@ acl_allows() {
 promote_cli_ok() {
   local host="$1" reply
   shift
-  reply=$(promote_cli "$host" "$@" 2>&1 | tr -d '\r') || true
+  reply=$(promote_cli "$host" "$@" | tr -d '\r') || true
   if [ "$reply" != "OK" ]; then
     echo "Error: $host answered '$reply' to $1 $2." >&2
     return 1
@@ -138,7 +140,7 @@ read_pod_states() {
   unreachable_pods=""
   local fqdn info role first
   for fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
-    info=$(promote_cli "$fqdn" INFO replication 2>&1) || true
+    info=$(promote_cli "$fqdn" INFO replication) || true
     role=$(info_field "$info" role)
     if is_empty "$role"; then
       first=$(printf '%s\n' "$info" | tr -d '\r' | head -n 1)
@@ -192,7 +194,7 @@ catch_up() {
   changed_masters="$changed_masters $target_fqdn"
   deadline=$(( $(date +%s) + PROMOTE_CATCH_UP_TIMEOUT ))
   while :; do
-    info=$(promote_cli "$target_fqdn" INFO replication 2>/dev/null) || info=""
+    info=$(promote_cli "$target_fqdn" INFO replication) || info=""
     link=$(info_field "$info" master_link_status)
     offset=$(info_field "$info" master_repl_offset)
     if [ "$link" = "up" ] && [ -n "$offset" ] && [ "$offset" -ge "$ahead_offset" ]; then
@@ -350,7 +352,7 @@ promote_target() {
     # Recorded only when this run changes it, with what it was, so a run
     # after one that succeeded doesn't put a working cluster back to 0.
     local reply priority status=0
-    reply=$(promote_cli "$fqdn" CONFIG GET replica-priority 2>&1) || status=$?
+    reply=$(promote_cli "$fqdn" CONFIG GET replica-priority) || status=$?
     reply=$(printf '%s' "$reply" | tr -d '\r')
     priority=$(printf '%s\n' "$reply" | sed -n 2p)
     # Two lines, the name and a number: anything else can't be put back.
