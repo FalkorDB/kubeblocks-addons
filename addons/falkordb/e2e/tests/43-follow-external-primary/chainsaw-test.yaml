@@ -467,8 +467,8 @@ spec:
                 fdb_verify_keys "$NAMESPACE" "$pod" e2e-promoted 20 || exit 1
                 fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
                 acl="$(fdb_cli "$NAMESPACE" "$pod" ACL GETUSER kbreplicator-sentinel | tr -d '\r')"
-                if printf '%s\n' "$acl" | grep -q -- '-slaveof'; then
-                  fdb_fail "$pod still keeps SLAVEOF from sentinel"
+                if printf '%s\n' "$acl" | grep -qE -- '-(slaveof|replicaof)'; then
+                  fdb_fail "$pod still keeps SLAVEOF or REPLICAOF from sentinel: $acl"
                   exit 1
                 fi
               done

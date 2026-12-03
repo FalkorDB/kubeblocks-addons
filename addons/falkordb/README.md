@@ -1656,6 +1656,10 @@ first. If any step fails, the operation puts back what it changed: the
 Sentinels it registered forget the cluster, the Sentinel account and the
 default user lose `REPLICAOF` again, `replica-priority` goes back to `0`, and
 each pod replicates from what it did before, so the cluster stays fenced.
+Putting back is best effort: a step that fails there, such as a Sentinel or a
+pod that stopped answering, is named in the operation's log with the command
+to run by hand. Check the log of a failed promotion, and the pods' `INFO
+replication`, before you run it again.
 
 A pod that doesn't answer is left out; it follows the new primary once it
 restarts without `REPLICATION_MODE`. Running it again after it succeeded

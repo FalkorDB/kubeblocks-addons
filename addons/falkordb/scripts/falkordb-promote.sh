@@ -211,11 +211,11 @@ roll_back() {
   done
   for fqdn in $sentinel_granted_pods; do
     promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" -slaveof -replicaof ||
-      echo "Warning: couldn't take SLAVEOF back from $sentinel_user on $fqdn." >&2
+      echo "Warning: couldn't take SLAVEOF back from $sentinel_user on $fqdn; run ACL SETUSER $sentinel_user -slaveof -replicaof there." >&2
   done
   for fqdn in $priority_pods; do
     promote_cli_ok "$fqdn" CONFIG SET replica-priority 0 ||
-      echo "Warning: couldn't set replica-priority back to 0 on $fqdn." >&2
+      echo "Warning: couldn't set replica-priority back to 0 on $fqdn; run CONFIG SET replica-priority 0 there." >&2
   done
   # The target comes first in the list, so it stops running as master before
   # the others are pointed back.
@@ -223,7 +223,7 @@ roll_back() {
     prev="${pod_master[$fqdn]:-}"
     # shellcheck disable=SC2086 # "host port"
     promote_cli_ok "$fqdn" REPLICAOF ${prev:-fenced.invalid 6379} ||
-      echo "Warning: couldn't point $fqdn back at ${prev:-fenced.invalid 6379}." >&2
+      echo "Warning: couldn't point $fqdn back at ${prev:-fenced.invalid 6379}; run REPLICAOF ${prev:-fenced.invalid 6379} there." >&2
   done
 }
 

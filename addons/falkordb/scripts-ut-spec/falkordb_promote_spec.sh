@@ -204,6 +204,9 @@ Describe "falkordb-promote.sh"
     The status should be success
     The stdout should include "promoted"
     The line 4 of result of function calls should match pattern "* ACL SETUSER default +slaveof +replicaof"
+    The result of function calls should include "$P0 ACL SETUSER default +slaveof +replicaof"
+    The result of function calls should include "$P1 ACL SETUSER default +slaveof +replicaof"
+    The result of function calls should include "$P2 ACL SETUSER default +slaveof +replicaof"
   End
 
   It "points the others at the announced hostname"
@@ -225,8 +228,12 @@ Describe "falkordb-promote.sh"
     When call promote
     The status should be success
     The stdout should include "every sentinel monitors $P0:6379 as graph-falkordb"
+    The result of function calls should include "$P0 ACL SETUSER kbreplicator-sentinel +slaveof +replicaof"
     The result of function calls should include "$P1 ACL SETUSER kbreplicator-sentinel +slaveof +replicaof"
+    The result of function calls should include "register s-0.sent graph-falkordb $P0 6379"
     The result of function calls should include "register s-1.sent graph-falkordb $P0 6379"
+    The contents of file "$STATE/sent-s-0.sent" should eq "$P0 6379"
+    The contents of file "$STATE/sent-s-1.sent" should eq "$P0 6379"
     The result of function calls should not include "SENTINEL REMOVE"
   End
 
