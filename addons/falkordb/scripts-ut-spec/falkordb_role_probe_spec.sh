@@ -63,6 +63,20 @@ Describe "FalkorDB Role Probe Script Tests"
       The stdout should eq "primary"
     End
 
+    It "never gives the role to a pod whose own server doesn't answer"
+      CURRENT_POD_NAME="graph-falkordb-0"
+      STATES="graph-falkordb-0=down"
+      When call probe_role
+      The stdout should eq "secondary"
+    End
+
+    It "hands it to the next pod while ordinal 0's server is hung"
+      CURRENT_POD_NAME="graph-falkordb-1"
+      STATES="graph-falkordb-0=down"
+      When call probe_role
+      The stdout should eq "primary"
+    End
+
     It "takes it from ordinal 0 while another pod runs as master"
       CURRENT_POD_NAME="graph-falkordb-0"
       STATES="graph-falkordb-2=master"
@@ -88,7 +102,9 @@ Describe "FalkorDB Role Probe Script Tests"
   Describe "pod_state()"
     redis_reply() { :; }
     timeout() { shift; redis_reply "$@"; }
-    cleanup_reply() { unset REDIS_DEFAULT_PASSWORD REDISCLI_AUTH; rm -f "${CALL:-}"; }
+    setup_reply() { SERVICE_PORT=6379; REDIS_CLI_TLS_CMD=""; }
+    cleanup_reply() { unset REDIS_DEFAULT_PASSWORD REDISCLI_AUTH SERVICE_PORT REDIS_CLI_TLS_CMD; rm -f "${CALL:-}"; }
+    BeforeEach 'setup_reply'
     AfterEach 'cleanup_reply'
 
     It "reads a master"
@@ -113,6 +129,24 @@ Describe "FalkorDB Role Probe Script Tests"
       redis_reply() { echo "Could not connect to Redis at graph-falkordb-0.h:6379: Name or service not known"; return 1; }
       When call pod_state graph-falkordb-0.h
       The stdout should eq "down"
+    End
+
+    It "takes a failed TLS handshake as down"
+      redis_reply() { echo "Could not negotiate a TLS connection: Connection reset by peer"; return 1; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "down"
+    End
+
+    It "takes a connection reset as down, even when redis-cli exits 0"
+      redis_reply() { echo "Error: Connection reset by peer"; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "down"
+    End
+
+    It "takes an error reply that redis-cli exits non-zero on as up"
+      redis_reply() { echo "NOAUTH Authentication required."; return 1; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "up"
     End
 
     It "takes a call that times out as down"

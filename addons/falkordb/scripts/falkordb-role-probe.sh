@@ -21,8 +21,8 @@
 ROLE_PROBE_PING_TIMEOUT="${ROLE_PROBE_PING_TIMEOUT:-2}"
 
 # Prints master when the FalkorDB at $1 runs as master, up when it answers
-# anything else, an error such as LOADING included, and down when it doesn't
-# answer.
+# anything else, an error reply such as LOADING included, and down when it
+# doesn't answer.
 pod_state() {
   local host="$1" output status=0
   if [ -n "${REDIS_DEFAULT_PASSWORD:-}" ]; then
@@ -34,14 +34,20 @@ pod_state() {
     output=$(unset REDISCLI_AUTH; timeout "$ROLE_PROBE_PING_TIMEOUT" \
       redis-cli ${REDIS_CLI_TLS_CMD:-} -h "$host" -p "${SERVICE_PORT:-6379}" ROLE 2>&1) || status=$?
   fi
-  # timeout exits 124; redis-cli says "Could not connect" when nothing listens
-  # or the name doesn't resolve.
-  if [ "$status" -eq 124 ] || [ -z "$output" ] || [[ "$output" == *"Could not connect"* ]]; then
+  # Only a reply from the server counts: ROLE's first line, or an error reply,
+  # which starts with an upper-case code (LOADING, NOAUTH, ERR...). What
+  # redis-cli says itself when it gets no reply (Could not connect, a TLS
+  # handshake or a reset connection) doesn't, and timeout exits 124.
+  local first="${output%%$'\n'*}"
+  first="${first%$'\r'}"
+  if [ "$status" -eq 124 ]; then
     printf '%s' down
-  elif [ "${output%%$'\n'*}" = master ]; then
+  elif [ "$first" = master ]; then
     printf '%s' master
-  else
+  elif [ "$first" = slave ] || [[ "$first" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
     printf '%s' up
+  else
+    printf '%s' down
   fi
 }
 
@@ -64,11 +70,11 @@ external_replication_role() {
     wait
   )
 
-  local self_master=false peer_master=false lower_up=false
+  local self_state=down peer_master=false lower_up=false
   while read -r pod ordinal state; do
     [ -n "$pod" ] || continue
     if [ "$pod" = "$current" ]; then
-      [ "$state" = master ] && self_master=true
+      self_state="$state"
     elif [ "$state" = master ]; then
       peer_master=true
     elif [ "$state" = up ] && [ "$ordinal" -lt "$current_ordinal" ]; then
@@ -76,9 +82,11 @@ external_replication_role() {
     fi
   done <<< "$states"
 
-  if $self_master; then
+  # A pod whose own server doesn't answer never holds the role, so the next
+  # pod that answers takes it.
+  if [ "$self_state" = master ]; then
     printf '%s' primary
-  elif $peer_master || $lower_up; then
+  elif [ "$self_state" = down ] || $peer_master || $lower_up; then
     printf '%s' secondary
   else
     printf '%s' primary
