@@ -143,12 +143,6 @@ spec:
                 fdb_retry "$pod to finish its sync" fdb_assert_replication_up "$NAMESPACE" "$pod"
                 fdb_assert_config "$NAMESPACE" "$pod" replica-priority 0
                 fdb_assert_config "$NAMESPACE" "$pod" replica-read-only yes
-                # Nothing can point the pod elsewhere.
-                reply="$(fdb_cli "$NAMESPACE" "$pod" REPLICAOF NO ONE | tr -d '\r')"
-                case "$reply" in
-                  *"unknown command"*) fdb_log "$pod has no REPLICAOF" ;;
-                  *) fdb_fail "$pod answered REPLICAOF NO ONE with '$reply'"; exit 1 ;;
-                esac
                 # A Sentinel that still monitors the follower can't redirect it.
                 if fdb_cli "$NAMESPACE" "$pod" ACL GETUSER kbreplicator-sentinel | tr -d '\r' | grep -q slaveof; then
                   fdb_fail "$pod still lets sentinel run SLAVEOF"
