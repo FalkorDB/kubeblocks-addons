@@ -235,7 +235,9 @@ construct_sentinel_sub_command() {
       value=$(resolve_sentinel_setting quorum) || return 1
       echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port $value"
       ;;
-    "down-after-milliseconds"|"failover-timeout"|"parallel-syncs")
+    # quorum too: SENTINEL monitor sets it only for a master the sentinel does
+    # not monitor yet, and is skipped for one it does
+    "quorum"|"down-after-milliseconds"|"failover-timeout"|"parallel-syncs")
       value=$(resolve_sentinel_setting "$command") || return 1
       echo "SENTINEL set $master_name $command $value"
       ;;
@@ -350,7 +352,7 @@ register_to_sentinel() {
     echo "Sentinel is already monitoring $master_name at $master_addr. Skipping monitor registration."
   fi
   #configure the FalkorDB primary with Sentinel
-  sentinel_configure_commands=("down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
+  sentinel_configure_commands=("quorum" "down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
   if [ "$IS_REDIS5" != "true" ]; then
     sentinel_configure_commands+=("auth-user")
   fi
@@ -542,7 +544,7 @@ query_sentinel_master_settings() {
 # and some could not be asked: they may well have them, and registering the
 # configured ones instead would overwrite the settings the database runs with.
 load_established_sentinel_settings() {
-  local sentinel_pod_fqdn settings reports="" counts top second field value unanswered=0
+  local sentinel_pod_fqdn settings reports="" counts top total field value unanswered=0
   if [ "$KEEP_ESTABLISHED_SENTINEL_SETTINGS" != "true" ]; then
     return 0
   fi
@@ -571,8 +573,10 @@ load_established_sentinel_settings() {
   # "<count> <settings>" lines, the most reported first
   counts=$(printf '%s' "$reports" | sort | uniq -c | sort -rn)
   top=$(echo "$counts" | sed -n 1p | awk '{print $1}')
-  second=$(echo "$counts" | sed -n 2p | awk '{print $1}')
-  if [ "${second:-0}" -eq "$top" ]; then
+  total=$(echo "$counts" | awk '{n += $1} END {print n + 0}')
+  # more than half of the reports, not just the most: with 4 sentinels a 2-1-1
+  # split has no majority
+  if [ $((top * 2)) -le "$total" ]; then
     echo "Error: the sentinels disagree on the settings for $master_name, with no majority: $(echo "$counts" | awk '{print $2 " (" $1 ")"}' | paste -sd' ' -); not registering. Set them with SENTINEL SET on every sentinel, then retry." >&2
     return 1
   fi

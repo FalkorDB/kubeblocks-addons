@@ -449,6 +449,22 @@ Describe 'register_to_sentinel.sh'
       The line 3 of output should eq "60000"
     End
 
+    # the most reported settings are not enough: 2 of 4 is no majority
+    It 'fails when the most reported settings are not held by more than half'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      sentinel_pod_fqdn_list=(sent-0.h sent-1.h sent-2.h sent-3.h)
+      query_sentinel_master_settings() {
+        case "$1" in
+          sent-0.h|sent-1.h) echo "down-after-milliseconds 5000" ;;
+          sent-2.h) echo "down-after-milliseconds 30000" ;;
+          sent-3.h) echo "down-after-milliseconds 7000" ;;
+        esac
+      }
+      When call load_established_sentinel_settings
+      The status should be failure
+      The stderr should include "the sentinels disagree on the settings for fdb-falkordb, with no majority"
+    End
+
     It 'fails when the sentinels disagree with no majority'
       KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
       query_sentinel_master_settings() {
@@ -730,6 +746,18 @@ Describe 'register_to_sentinel.sh'
       The output should include "Command:SENTINEL set fdb-falkordb down-after-milliseconds 20000"
       The output should include "Command:SENTINEL set fdb-falkordb failover-timeout 90000"
       The output should include "Command:SENTINEL set fdb-falkordb parallel-syncs 2"
+    End
+
+    # SENTINEL monitor is skipped for a master the sentinel already monitors
+    It 'sets the quorum of a master the sentinel already monitors'
+      export SENTINEL_QUORUM=3
+      check_connectivity() { return 0; }
+      execute_sentinel_sub_command() { echo "Command:$3"; return 0; }
+      get_master_addr_by_name() { printf 'fdb-falkordb-0.h\n6379\n'; }
+      When call register_to_sentinel "sent-0" "fdb-falkordb" "fdb-falkordb-0.h" "6379"
+      The status should be success
+      The output should not include "Command:SENTINEL monitor"
+      The output should include "Command:SENTINEL set fdb-falkordb quorum 3"
     End
 
 #    It 'fails when connectivity to sentinel host fails'

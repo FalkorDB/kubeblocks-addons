@@ -201,7 +201,7 @@ primary with these values:
 
 | Env | Sentinel setting | Default |
 |---|---|---|
-| `SENTINEL_QUORUM` | quorum, in `SENTINEL monitor` | `2` |
+| `SENTINEL_QUORUM` | quorum (`SENTINEL monitor`, then `SENTINEL SET`) | `2` |
 | `SENTINEL_DOWN_AFTER_MILLISECONDS` | `down-after-milliseconds` | `30000` |
 | `SENTINEL_FAILOVER_TIMEOUT` | `failover-timeout` (ms) | `60000` |
 | `SENTINEL_PARALLEL_SYNCS` | `parallel-syncs` | `1` |
