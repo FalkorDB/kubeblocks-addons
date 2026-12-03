@@ -1059,6 +1059,13 @@ build_redis_server_start_cmd() {
   local module_path="${1:-/var/lib/falkordb/bin}"
   local extra_module_args="${FALKORDB_EXTRA_MODULES_ARGS:-}"
   local exec_cmd="${redis_server_process_name} /etc/redis/redis.conf"
+  # Moving a FalkorDB 4 volume to FalkorDB 6: Valkey refuses the save files
+  # Redis 7.4 and later write unless their RDB version check is relaxed. The
+  # image's own entrypoint does the same for FALKORDB_REDIS_MIGRATION=1, which
+  # is set for one start only, until the data is saved in Valkey's format.
+  if [ "${FALKORDB_REDIS_MIGRATION:-0}" = "1" ] && [ "${redis_server_process_name}" = "valkey-server" ]; then
+    exec_cmd="$exec_cmd --rdb-version-check relaxed"
+  fi
   if [ -f "${module_path}/falkordb.so" ]; then
     exec_cmd="$exec_cmd --loadmodule ${module_path}/falkordb.so ${FALKORDB_ARGS} ${extra_module_args}"
   fi

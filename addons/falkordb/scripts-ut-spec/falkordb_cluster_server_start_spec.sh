@@ -1968,6 +1968,7 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
     module_un_setup() {
       rm -rf "$module_dir"
       unset FALKORDB_ARGS
+      unset FALKORDB_REDIS_MIGRATION
       unset FALKORDB_EXTRA_MODULES_ARGS
     }
     After 'module_un_setup'
@@ -1993,6 +1994,20 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       When call build_redis_server_start_cmd "$module_dir"
       The status should be success
       The stdout should eq "redis-server /etc/redis/redis.conf"
+    End
+
+    It "relaxes the RDB version check for a migration from Redis, on Valkey only"
+      redis_server_process_name="valkey-server"
+      export FALKORDB_REDIS_MIGRATION=1
+      When call build_redis_server_start_cmd "$module_dir"
+      The stdout should start with "valkey-server /etc/redis/redis.conf --rdb-version-check relaxed --loadmodule"
+    End
+
+    It "ignores FALKORDB_REDIS_MIGRATION on Redis"
+      redis_server_process_name="redis-server"
+      export FALKORDB_REDIS_MIGRATION=1
+      When call build_redis_server_start_cmd "$module_dir"
+      The stdout should not include "rdb-version-check"
     End
   End
 
