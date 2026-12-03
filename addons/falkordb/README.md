@@ -1606,33 +1606,65 @@ In either mode:
   `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
   a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a
   Sentinel that couldn't be asked can't redirect a pod either;
-- the pod with the lowest ordinal that answers `PING` holds the `primary`
-  role, because KubeBlocks needs one to finish provisioning and the primary
-  Service needs an endpoint: ordinal 0, or the next pod while ordinal 0 is
-  down. It's a replica like the others and takes no writes. Switchover and
-  registering to Sentinel do nothing.
+- a pod that runs as master, once promoted, holds the `primary` role.
+  Otherwise the pod with the lowest ordinal that answers holds it, because
+  KubeBlocks needs one to finish provisioning and the primary Service needs an
+  endpoint: ordinal 0, or the next pod while ordinal 0 is down. It's a replica
+  like the others and takes no writes. Switchover and registering to Sentinel
+  do nothing.
 
 A fenced cluster keeps its data, so it is the state to put a former primary in
 before deciding what to do with it. Changing the mode or the source restarts
-the pods. Taking `REPLICATION_MODE` away, which makes the cluster pick a
-primary of its own again, isn't supported yet, nor is setting it on a cluster
-that has a primary: either needs a promote or demote step that hands the
-primary role and Sentinel's monitoring over. It works in the `replication`
-and `standalone` topologies; sharded clusters don't support it.
+the pods. Setting `REPLICATION_MODE` on a cluster that has a primary isn't
+supported yet: fence it. It works in the `replication` and `standalone`
+topologies; sharded clusters don't support it.
 
-`REPLICAOF` stays available, so an operator can promote a pod by hand in an
-emergency. Fence the cluster first: until `REPLICATION_MODE` is taken away, a
-pod that restarts goes back to what it says, and a follower would resync from
-the source and drop the writes it took. Promote the pod that holds the
-`primary` role, ordinal 0 unless it's down, with `REPLICAOF NO ONE`, then
-point the other pods at it with `REPLICAOF`. If a pod with a lower ordinal
-comes back, it takes the role, and the primary Service with it, without
-taking writes. Sentinel doesn't monitor it until
-it is registered again, so nothing fails it over meanwhile.
-On a cluster without a password, Sentinel connects as the default user, so in
-either mode that user can't run `REPLICAOF` or `SLAVEOF` either: run
-`ACL SETUSER default +replicaof +slaveof` on every pod first, the one you
-promote and each one you point at it.
+To give a fenced cluster a primary of its own again, run the
+`falkordb-promote` operation, then take `REPLICATION_MODE` and the
+`REPLICATION_SOURCE_*` variables away:
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-promote
+spec:
+  clusterName: falkordb
+  type: Custom
+  custom:
+    opsDefinitionName: falkordb-promote
+    components:
+      - componentName: falkordb
+```
+
+It runs on the pod that holds the `primary` role and:
+
+1. refuses unless `REPLICATION_MODE` is `fenced`, or another pod already runs
+   as master;
+2. reads every pod's replication offset. If another pod received more of the
+   old source's stream, this pod replicates from it until it has caught up;
+3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets
+   `replica-priority` back to `100` on every pod;
+4. with Sentinels, gives the Sentinel account `SLAVEOF` and `REPLICAOF` back
+   and registers this pod with every Sentinel.
+
+A pod that doesn't answer is left out; it follows the new primary once it
+restarts without `REPLICATION_MODE`. Running it again after it succeeded
+changes nothing. Take `REPLICATION_MODE` away soon after: until then a pod
+that restarts is fenced again, and the cluster stops taking writes if that
+pod is the primary. Once it is gone, each pod that restarts asks the others
+and follows the one that runs as master, with or without Sentinels.
+
+`REPLICAOF` stays available, so an operator can also promote a pod by hand.
+Fence the cluster first: until `REPLICATION_MODE` is taken away, a pod that
+restarts goes back to what it says, and a follower would resync from the
+source and drop the writes it took. Promote a pod with `REPLICAOF NO ONE`,
+then point the other pods at it with `REPLICAOF`; the `primary` role follows
+it. Sentinel doesn't monitor it until it is registered again, so nothing fails
+it over meanwhile. On a cluster without a password, Sentinel connects as the
+default user, so in either mode that user can't run `REPLICAOF` or `SLAVEOF`
+either: run `ACL SETUSER default +replicaof +slaveof` on every pod first, the
+one you promote and each one you point at it.
 
 With TLS, the follower checks the source's certificate against its own CA, so
 both have to share one.

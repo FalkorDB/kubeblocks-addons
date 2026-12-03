@@ -22,7 +22,9 @@ spec:
     standalone topology, which has no Sentinels, checks the same without them.
     Switching the follower to
     REPLICATION_MODE=fenced checks that it then keeps its data and still takes
-    no writes, with nothing to follow.
+    no writes, with nothing to follow. The falkordb-promote operation then
+    makes the fenced cluster's role holder a writable primary that its
+    Sentinels monitor, and taking REPLICATION_MODE away keeps it one.
   steps:
     - name: create the source cluster
       try:
@@ -380,3 +382,102 @@ spec:
             content: |
               . "$E2E_LIB_DIR/falkordb.sh"
               fdb_clean_state_dir
+
+    - name: a fenced follower is promoted and keeps its primary without REPLICATION_MODE
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              kubectl apply -n "$NAMESPACE" -f - <<'EOF'
+              apiVersion: operations.kubeblocks.io/v1alpha1
+              kind: OpsRequest
+              metadata:
+                name: fdb-fol-promote
+              spec:
+                clusterName: fdb-fol
+                type: Custom
+                custom:
+                  opsDefinitionName: falkordb-promote
+                  components:
+                    - componentName: falkordb
+              EOF
+              fdb_wait_ops_phase "$NAMESPACE" fdb-fol-promote Succeed || exit 1
+
+              # The role holder is promoted, and the role stays on it.
+              primary=fdb-fol-falkordb-0
+              fdb_assert_role "$NAMESPACE" "$primary" master
+              holder_is() { [ "$(fdb_primary "$NAMESPACE" fdb-fol falkordb 2>/dev/null)" = "$1" ]; }
+              fdb_retry "the primary role to stay on $primary" holder_is "$primary" || exit 1
+
+              follows_primary() {
+                local master_host
+                master_host="$(fdb_cli "$NAMESPACE" "$1" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                case "$master_host" in "$primary".*) ;; *) return 1 ;; esac
+                fdb_assert_replication_up "$NAMESPACE" "$1"
+              }
+              check_replicas() {
+                for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                  [ "$pod" = "$primary" ] && continue
+                  fdb_retry "$pod to replicate from $primary" follows_primary "$pod" || return 1
+                done
+              }
+              check_replicas || exit 1
+
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-promoted 20
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_retry "the promoted writes on $pod" fdb_verify_keys "$NAMESPACE" "$pod" e2e-promoted 20 || exit 1
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
+              done
+
+              for sentinel in $(fdb_pods "$NAMESPACE" fdb-fol falkordb-sent); do
+                addr="$(fdb_sentinel_master_addr "$NAMESPACE" "$sentinel" fdb-fol-falkordb)" || exit 1
+                case "$addr" in
+                  "$primary".*) fdb_log "$sentinel monitors $addr" ;;
+                  *) fdb_fail "$sentinel monitors '$addr', expected $primary"; exit 1 ;;
+                esac
+              done
+
+              # Taking REPLICATION_MODE away restarts the pods: each must come
+              # back following the promoted pod, not fenced again.
+              kubectl patch cluster -n "$NAMESPACE" fdb-fol --type=json -p \
+                '[{"op":"replace","path":"/spec/componentSpecs/0/env","value":[]}]'
+              restarted() {
+                [ -z "$(kubectl exec -n "$NAMESPACE" "$1" -c "$FDB_CONTAINER" -- \
+                  sh -c 'printf %s "${REPLICATION_MODE:-}"' 2>/dev/null)" ] &&
+                  [ "$(fdb_config_get "$NAMESPACE" "$1" replica-priority)" = 100 ]
+              }
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_retry "$pod to restart without REPLICATION_MODE" restarted "$pod" || exit 1
+              done
+              kubectl wait cluster -n "$NAMESPACE" fdb-fol \
+                --for=jsonpath='{.status.phase}'=Running --timeout=10m
+
+              # A restart of the primary may hand it to a replica through
+              # Sentinel; what must hold is one writable primary with the data.
+              fdb_retry "one primary and one secondary" \
+                fdb_assert_role_counts "$NAMESPACE" fdb-fol falkordb 1 1 || exit 1
+              primary="$(fdb_primary "$NAMESPACE" fdb-fol falkordb)" || exit 1
+              fdb_assert_role "$NAMESPACE" "$primary" master
+              check_replicas || exit 1
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-promoted-after 20
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
+                fdb_retry "the writes on $pod" fdb_verify_keys "$NAMESPACE" "$pod" e2e-promoted-after 20 || exit 1
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-promoted 20 || exit 1
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
+                acl="$(fdb_cli "$NAMESPACE" "$pod" ACL GETUSER kbreplicator-sentinel | tr -d '\r')"
+                if printf '%s\n' "$acl" | grep -q -- '-slaveof'; then
+                  fdb_fail "$pod still keeps SLAVEOF from sentinel"
+                  exit 1
+                fi
+              done
+      catch:
+        - events: {}
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              fdb_custom_ops_logs "$NAMESPACE"
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol
+            tail: 200

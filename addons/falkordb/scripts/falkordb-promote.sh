@@ -1,0 +1,225 @@
+#!/bin/bash
+# Promotes a fenced cluster (REPLICATION_MODE=fenced, see falkordb-start.sh) to
+# run with a primary of its own. Run by the falkordb-promote OpsDefinition on
+# the pod that holds the primary role (see falkordb-role-probe.sh), so its
+# CURRENT_POD_* variables describe the pod promoted.
+#
+# 1. Every pod that answers reports its replication offset. If another pod
+#    received more of the old source's stream than this one, this pod catches
+#    up from it first, so no write any pod holds is lost.
+# 2. This pod runs REPLICAOF NO ONE and the others replicate from it. Their
+#    replica-priority goes back to 100, so Sentinel can fail over to them.
+# 3. With sentinels, the sentinel account gets SLAVEOF and REPLICAOF back and
+#    every sentinel monitors this pod.
+#
+# REPLICATION_MODE stays set: take it away next. Until then a pod that
+# restarts is fenced again. Running it again once it succeeded changes nothing.
+
+# shellcheck disable=SC2034
+ut_mode="false"
+test || __() {
+  # when running in non-unit test mode, set the options "set -ex".
+  set -ex;
+}
+
+# Seconds this pod may take to catch up with a pod that is ahead of it.
+PROMOTE_CATCH_UP_TIMEOUT="${PROMOTE_CATCH_UP_TIMEOUT:-300}"
+PROMOTE_POLL_SECONDS="${PROMOTE_POLL_SECONDS:-2}"
+
+load_common_library() {
+  # the common library and the register script are written by the OpsDefinition
+  # shellcheck disable=SC1091
+  source /scripts/common.sh
+  # Loads the register script's functions without running it.
+  # shellcheck disable=SC1091
+  __SOURCED__=promote source /scripts/falkordb-register-to-sentinel.sh
+}
+
+# promote_cli <host> <redis-cli args...>: the password travels in REDISCLI_AUTH,
+# never on the command line, and none is sent when there is none.
+promote_cli() {
+  local host="$1" status=0
+  shift
+  # xtrace would print the password with the assignment
+  unset_xtrace_when_ut_mode_false
+  # shellcheck disable=SC2086 # REDIS_CLI_TLS_CMD holds several flags
+  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    (unset REDISCLI_AUTH; timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@") || status=$?
+  else
+    REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@" || status=$?
+  fi
+  set_xtrace_when_ut_mode_false
+  return "$status"
+}
+
+# info_field <INFO output> <field>
+info_field() {
+  printf '%s\n' "$1" | tr -d '\r' | awk -F: -v key="$2" '$1 == key { print $2; exit }'
+}
+
+# promote_cli_ok <host> <args...>: runs a command that must answer OK.
+promote_cli_ok() {
+  local host="$1" reply
+  shift
+  reply=$(promote_cli "$host" "$@" 2>&1 | tr -d '\r') || true
+  if [ "$reply" != "OK" ]; then
+    echo "Error: $host answered '$reply' to $1 $2." >&2
+    return 1
+  fi
+}
+
+# Reads every pod's role and offset into pod_role/pod_offset, keyed by FQDN,
+# and lists the pods that don't answer in unreachable_pods.
+read_pod_states() {
+  declare -gA pod_role pod_offset
+  unreachable_pods=""
+  local fqdn info role
+  for fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
+    info=$(promote_cli "$fqdn" INFO replication 2>/dev/null) || info=""
+    role=$(info_field "$info" role)
+    if is_empty "$role"; then
+      echo "pod $fqdn doesn't answer, leaving it out."
+      unreachable_pods="${unreachable_pods:+$unreachable_pods }$fqdn"
+      continue
+    fi
+    pod_role[$fqdn]="$role"
+    pod_offset[$fqdn]=$(info_field "$info" master_repl_offset)
+    echo "pod $fqdn: role $role, offset ${pod_offset[$fqdn]:-unknown}"
+  done
+}
+
+# The address the others replicate from and the sentinels monitor: the one the
+# register script would register for this pod.
+resolve_primary_addr() {
+  local port="${SERVICE_PORT:-6379}"
+  redis_announce_host_value=""
+  redis_announce_port_value=""
+  parse_redis_primary_announce_addr "$CURRENT_POD_NAME"
+  if ! is_empty "$redis_announce_host_value" && ! is_empty "$redis_announce_port_value"; then
+    primary_host=$(get_announce_hostname_override_or_default "$redis_announce_host_value" "$CURRENT_POD_NAME")
+    primary_port="$redis_announce_port_value"
+  elif [ "$FIXED_POD_IP_ENABLED" == "true" ]; then
+    primary_host=$(get_announce_hostname_override_or_default "$CURRENT_POD_IP" "$CURRENT_POD_NAME")
+    primary_port="$port"
+  else
+    primary_host=$(get_announce_hostname_override_or_default "$target_fqdn" "$CURRENT_POD_NAME")
+    primary_port="$port"
+  fi
+}
+
+# catch_up <fqdn of the pod ahead> <its offset>: this pod replicates from that
+# pod until it holds as much, then stops.
+catch_up() {
+  local ahead="$1" ahead_offset="$2" deadline info link offset
+  echo "pod $ahead is ahead of $target_fqdn (offset $ahead_offset against ${pod_offset[$target_fqdn]}); catching up from it first."
+  promote_cli_ok "$target_fqdn" REPLICAOF "$ahead" "${SERVICE_PORT:-6379}" || return 1
+  deadline=$(( $(date +%s) + PROMOTE_CATCH_UP_TIMEOUT ))
+  while :; do
+    info=$(promote_cli "$target_fqdn" INFO replication 2>/dev/null) || info=""
+    link=$(info_field "$info" master_link_status)
+    offset=$(info_field "$info" master_repl_offset)
+    if [ "$link" = "up" ] && [ -n "$offset" ] && [ "$offset" -ge "$ahead_offset" ]; then
+      echo "$target_fqdn caught up: offset $offset."
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "Error: $target_fqdn didn't catch up with $ahead within ${PROMOTE_CATCH_UP_TIMEOUT}s (link ${link:-unknown}, offset ${offset:-unknown} of $ahead_offset). It still replicates from $ahead; run the promotion again." >&2
+      return 1
+    fi
+    sleep_when_ut_mode_false "$PROMOTE_POLL_SECONDS"
+  done
+}
+
+promote() {
+  if [ "${REPLICATION_MODE:-}" != "fenced" ]; then
+    echo "Error: REPLICATION_MODE is '${REPLICATION_MODE:-}': only a fenced cluster can be promoted. Fence it first." >&2
+    return 1
+  fi
+  target_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
+  if is_empty "$target_fqdn"; then
+    echo "Error: $CURRENT_POD_NAME isn't in REDIS_POD_FQDN_LIST: $REDIS_POD_FQDN_LIST." >&2
+    return 1
+  fi
+
+  read_pod_states
+  if [ -z "${pod_role[$target_fqdn]:-}" ]; then
+    echo "Error: $target_fqdn, the pod to promote, doesn't answer." >&2
+    return 1
+  fi
+  local fqdn
+  for fqdn in "${!pod_role[@]}"; do
+    if [ "$fqdn" != "$target_fqdn" ] && [ "${pod_role[$fqdn]}" = "master" ]; then
+      echo "Error: $fqdn already runs as master; promote that pod, or point it back at $target_fqdn by hand." >&2
+      return 1
+    fi
+  done
+
+  # A cluster without a password keeps REPLICAOF away from the default user
+  # while REPLICATION_MODE is set (see build_redis_default_accounts).
+  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    for fqdn in "${!pod_role[@]}"; do
+      promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || return 1
+    done
+  fi
+
+  if [ "${pod_role[$target_fqdn]}" != "master" ]; then
+    local ahead="" ahead_offset="${pod_offset[$target_fqdn]:-0}"
+    for fqdn in "${!pod_role[@]}"; do
+      if [ "$fqdn" != "$target_fqdn" ] && [ -n "${pod_offset[$fqdn]}" ] && [ "${pod_offset[$fqdn]}" -gt "$ahead_offset" ]; then
+        ahead="$fqdn"
+        ahead_offset="${pod_offset[$fqdn]}"
+      fi
+    done
+    if ! is_empty "$ahead"; then
+      catch_up "$ahead" "$ahead_offset" || return 1
+    fi
+    promote_cli_ok "$target_fqdn" REPLICAOF NO ONE || return 1
+    echo "$target_fqdn runs as master."
+  else
+    echo "$target_fqdn already runs as master."
+  fi
+
+  resolve_primary_addr
+  for fqdn in "${!pod_role[@]}"; do
+    promote_cli_ok "$fqdn" CONFIG SET replica-priority 100 || return 1
+    if [ "$fqdn" != "$target_fqdn" ]; then
+      promote_cli_ok "$fqdn" REPLICAOF "$primary_host" "$primary_port" || return 1
+      echo "$fqdn replicates from $primary_host:$primary_port."
+    fi
+  done
+
+  if ! is_empty "$SENTINEL_COMPONENT_NAME"; then
+    register_promoted_pod || return 1
+  fi
+
+  if ! is_empty "$unreachable_pods"; then
+    echo "Warning: $unreachable_pods didn't answer; each follows $primary_host once REPLICATION_MODE is taken away and it restarts."
+  fi
+  echo "promoted $CURRENT_POD_NAME. Take REPLICATION_MODE away next."
+}
+
+# The sentinel account lost SLAVEOF and REPLICAOF while REPLICATION_MODE was set
+# (see sync-acl.sh); every sentinel forgot this cluster (see
+# remove_component_from_sentinels).
+register_promoted_pod() {
+  local fqdn sentinel master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
+  local sentinel_user="${REDIS_SENTINEL_USER:-kbreplicator-sentinel}" account
+  for fqdn in "${!pod_role[@]}"; do
+    account=$(promote_cli "$fqdn" ACL GETUSER "$sentinel_user" 2>/dev/null | tr -d '\r') || account=""
+    if ! is_empty "$account"; then
+      promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" +slaveof +replicaof || return 1
+    fi
+  done
+  for sentinel in $(split "$SENTINEL_POD_FQDN_LIST" ","); do
+    # A sentinel that still monitors the name would keep its old address.
+    execute_sentinel_sub_command "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "SENTINEL REMOVE $master_name" >/dev/null 2>&1 || true
+    ( register_to_sentinel "$sentinel" "$master_name" "$primary_host" "$primary_port" ) || return 1
+  done
+  echo "every sentinel monitors $primary_host:$primary_port as $master_name."
+}
+
+# When included from shellspec, __SOURCED__ is defined and the script ends here.
+${__SOURCED__:+false} : || return 0
+
+load_common_library
+promote

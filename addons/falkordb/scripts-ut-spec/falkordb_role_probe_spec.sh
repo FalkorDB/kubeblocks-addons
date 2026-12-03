@@ -12,114 +12,130 @@ Describe "FalkorDB Role Probe Script Tests"
   Describe "probe_role() with REPLICATION_MODE"
     FQDNS="graph-falkordb-0.graph-falkordb-headless.ns.svc,graph-falkordb-1.graph-falkordb-headless.ns.svc,graph-falkordb-2.graph-falkordb-headless.ns.svc"
 
-    # Pods listed in DOWN don't answer; every PING is recorded in ASKED.
-    pod_answers() {
-      echo "$1" >> "$ASKED"
-      [[ ",${DOWN:-}," != *",${1%%.*},"* ]]
+    # STATES lists pod=state pairs; a pod it doesn't name is up.
+    pod_state() {
+      local pod="${1%%.*}" pair
+      for pair in ${STATES//,/ }; do
+        if [ "${pair%%=*}" = "$pod" ]; then
+          printf '%s' "${pair#*=}"
+          return
+        fi
+      done
+      printf '%s' up
     }
-    setup_asked() { ASKED=$(mktemp); }
-    cleanup_asked() { rm -f "$ASKED"; unset DOWN REDIS_POD_FQDN_LIST; }
-    BeforeEach 'setup_asked'
-    AfterEach 'cleanup_asked'
+    setup_mode() { REPLICATION_MODE="fenced"; REDIS_POD_FQDN_LIST="$FQDNS"; STATES=""; }
+    BeforeEach 'setup_mode'
+    AfterEach 'unset STATES'
 
-    It "gives the primary role to ordinal 0 without asking anyone"
-      REPLICATION_MODE="follower"
-      REDIS_POD_FQDN_LIST="$FQDNS"
+    It "gives the primary role to ordinal 0 when every pod is a replica"
       CURRENT_POD_NAME="graph-falkordb-0"
       When call probe_role
       The stdout should eq "primary"
-      The contents of file "$ASKED" should eq ""
     End
 
     It "reports a pod as a secondary while a lower one answers"
-      REPLICATION_MODE="fenced"
-      REDIS_POD_FQDN_LIST="$FQDNS"
       CURRENT_POD_NAME="graph-falkordb-2"
-      DOWN="graph-falkordb-0"
+      STATES="graph-falkordb-0=down"
       When call probe_role
       The stdout should eq "secondary"
     End
 
     It "hands the role to the next pod while ordinal 0 is down"
       REPLICATION_MODE="follower"
-      REDIS_POD_FQDN_LIST="$FQDNS"
       CURRENT_POD_NAME="graph-falkordb-1"
-      DOWN="graph-falkordb-0"
+      STATES="graph-falkordb-0=down"
       When call probe_role
       The stdout should eq "primary"
-      The contents of file "$ASKED" should eq "graph-falkordb-0.graph-falkordb-headless.ns.svc"
     End
 
-    It "asks only lower ordinals, comparing them as numbers"
-      REPLICATION_MODE="follower"
+    It "compares ordinals as numbers"
       REDIS_POD_FQDN_LIST="graph-falkordb-10.h,graph-falkordb-2.h,graph-falkordb-9.h"
       CURRENT_POD_NAME="graph-falkordb-9"
-      DOWN="graph-falkordb-2"
+      STATES="graph-falkordb-2=down"
       When call probe_role
       The stdout should eq "primary"
-      The contents of file "$ASKED" should eq "graph-falkordb-2.h"
+    End
+
+    It "gives the role to a pod that was promoted, whatever its ordinal"
+      CURRENT_POD_NAME="graph-falkordb-2"
+      STATES="graph-falkordb-2=master"
+      When call probe_role
+      The stdout should eq "primary"
+    End
+
+    It "takes it from ordinal 0 while another pod runs as master"
+      CURRENT_POD_NAME="graph-falkordb-0"
+      STATES="graph-falkordb-2=master"
+      When call probe_role
+      The stdout should eq "secondary"
     End
 
     It "takes ordinal 0 when the pod list is not there"
-      REPLICATION_MODE="follower"
+      unset REDIS_POD_FQDN_LIST
       CURRENT_POD_NAME="graph-falkordb-0"
       When call probe_role
       The stdout should eq "primary"
     End
 
     It "leaves other ordinals secondary when the pod list is not there"
-      REPLICATION_MODE="follower"
+      unset REDIS_POD_FQDN_LIST
       CURRENT_POD_NAME="graph-falkordb-1"
       When call probe_role
       The stdout should eq "secondary"
     End
   End
 
-  Describe "pod_answers()"
+  Describe "pod_state()"
     redis_reply() { :; }
     timeout() { shift; redis_reply "$@"; }
     cleanup_reply() { unset REDIS_DEFAULT_PASSWORD REDISCLI_AUTH; rm -f "${CALL:-}"; }
     AfterEach 'cleanup_reply'
 
-    It "takes PONG as up"
-      redis_reply() { echo PONG; }
-      When call pod_answers graph-falkordb-0.h
-      The status should be success
+    It "reads a master"
+      redis_reply() { printf 'master\n3021\n'; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "master"
+    End
+
+    It "reads a replica as up"
+      redis_reply() { printf 'slave\nfenced.invalid\n6379\nconnect\n-1\n'; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "up"
     End
 
     It "takes an error reply, such as LOADING, as up"
       redis_reply() { echo "LOADING Redis is loading the dataset in memory"; }
-      When call pod_answers graph-falkordb-0.h
-      The status should be success
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "up"
     End
 
     It "takes a refused connection or an unknown name as down"
       redis_reply() { echo "Could not connect to Redis at graph-falkordb-0.h:6379: Name or service not known"; return 1; }
-      When call pod_answers graph-falkordb-0.h
-      The status should be failure
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "down"
     End
 
-    It "takes a ping that times out as down"
+    It "takes a call that times out as down"
       timeout() { return 124; }
-      When call pod_answers graph-falkordb-0.h
-      The status should be failure
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "down"
     End
 
     It "sends the password through REDISCLI_AUTH, not the command line"
       REDIS_DEFAULT_PASSWORD="s3cret"
       CALL=$(mktemp)
-      redis_reply() { echo "$* auth=${REDISCLI_AUTH:-}" > "$CALL"; echo PONG; }
-      When call pod_answers graph-falkordb-0.h
-      The status should be success
-      The contents of file "$CALL" should eq "redis-cli -h graph-falkordb-0.h -p 6379 PING auth=s3cret"
+      redis_reply() { echo "$* auth=${REDISCLI_AUTH:-}" > "$CALL"; echo slave; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "up"
+      The contents of file "$CALL" should eq "redis-cli -h graph-falkordb-0.h -p 6379 ROLE auth=s3cret"
     End
 
     It "sends no password when there is none, even one the shell inherited"
       CALL=$(mktemp)
       export REDISCLI_AUTH="inherited"
-      redis_reply() { echo "auth=${REDISCLI_AUTH:-}" > "$CALL"; echo PONG; }
-      When call pod_answers graph-falkordb-0.h
-      The status should be success
+      redis_reply() { echo "auth=${REDISCLI_AUTH:-}" > "$CALL"; echo slave; }
+      When call pod_state graph-falkordb-0.h
+      The stdout should eq "up"
       The contents of file "$CALL" should eq "auth="
     End
   End

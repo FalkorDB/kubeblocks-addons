@@ -505,8 +505,16 @@ rebuild_redis_acl_file() {
 init_or_get_primary_from_redis_sentinel() {
   # check redis sentinel component env
   if ! env_exist SENTINEL_COMPONENT_NAME; then
-    # return default primary node if redis sentinel component name is not set
-    echo "SENTINEL_COMPONENT_NAME env is not set, try to use default primary node."
+    # Without sentinels a pod with data asks the others, so a pod promoted
+    # while REPLICATION_MODE was set (falkordb-promote.sh), or by hand, stays
+    # the primary when the pods restart; the default pod would otherwise take
+    # the role back and resync the others from itself.
+    if redis_data_dir_has_persisted_data; then
+      echo "SENTINEL_COMPONENT_NAME env is not set and $redis_data_dir holds persisted data ($persisted_data_entry); looking for a live primary among the other pods."
+      pick_primary_from_peers
+      return
+    fi
+    echo "SENTINEL_COMPONENT_NAME env is not set and $redis_data_dir has no persisted data, use default primary node."
     get_default_initialize_primary_node
     return
   fi
@@ -584,46 +592,7 @@ init_or_get_primary_from_redis_sentinel() {
     # live primary if there is one, and take the default only when none is.
     if [ "$sentinels_without_primary" -eq "${#sentinel_pod_fqdn_list[@]}" ]; then
       echo "every sentinel is reachable and none monitors $REDIS_COMPONENT_NAME, while $redis_data_dir holds persisted data ($persisted_data_entry); looking for a live primary among the other pods."
-      if ! find_live_primary_among_peers; then
-        echo "Error: cannot tell which pod is the live primary ($live_primary_error); refusing to pick a primary while sentinel monitors none. Exiting."
-        exit 1
-      fi
-      if ! is_empty "$live_primary_fqdn"; then
-        echo "follow the live primary $live_primary_fqdn reported by the pod itself."
-        primary="$live_primary_fqdn"
-        primary_port="$service_port"
-        return
-      fi
-      # Replicas that disagree on their primary (a failover that only partly
-      # propagated) leave no safe choice: the other pod may hold newer writes.
-      if ! is_empty "$peers_follow_current_pod" && ! is_empty "$peers_follow_other_pod"; then
-        echo "Error: no other pod is running as primary, $peers_follow_current_pod replicate from this pod but $peers_follow_other_pod from another; refusing to pick a primary. Exiting."
-        exit 1
-      fi
-      # The replicas still point at the primary that went away. When that is
-      # this pod (a restart during a rolling update), it takes the role back:
-      # following the default instead would make it a replica of one of its own
-      # replicas, and neither would ever serve as primary.
-      if ! is_empty "$peers_follow_current_pod"; then
-        current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
-        if is_empty "$current_pod_fqdn"; then
-          echo "Error: Failed to get current pod: $CURRENT_POD_NAME fqdn from redis pod fqdn list: $REDIS_POD_FQDN_LIST. Exiting."
-          exit 1
-        fi
-        echo "no other pod is running as primary and $peers_follow_current_pod replicate from this pod, take the primary role back."
-        primary="$current_pod_fqdn"
-        primary_port="$service_port"
-        return
-      fi
-      # They point at another pod that is not up as primary yet. Taking the
-      # default now could promote a replica that missed the latest writes; that
-      # pod takes the role back when it restarts.
-      if ! is_empty "$peers_follow_other_pod"; then
-        echo "Error: no other pod is running as primary and $peers_follow_other_pod replicate from a pod that is not; waiting for it rather than picking the default primary. Exiting."
-        exit 1
-      fi
-      echo "no other pod is running as primary, use default primary node."
-      get_default_initialize_primary_node
+      pick_primary_from_peers
       return
     fi
     echo "Error: no primary node found from all redis sentinels ($sentinels_without_primary of ${#sentinel_pod_fqdn_list[@]} reachable without a primary) and $redis_data_dir already holds persisted data ($persisted_data_entry); refusing to fall back to the default primary while sentinel is configured. Exiting."
@@ -639,6 +608,55 @@ init_or_get_primary_from_redis_sentinel() {
       primary_port=$(echo $host_port | cut -d: -f2)
     fi
   done
+}
+
+# Picks the primary from what the other pods report, for a pod with persisted
+# data that nothing else can tell its primary: no sentinel monitors the
+# component, or it has no sentinel. Follows a live master; takes the role back
+# when the replicas still follow this pod; takes the default only when no pod
+# says anything; and exits when the pods leave no safe choice.
+pick_primary_from_peers() {
+  if ! find_live_primary_among_peers; then
+    echo "Error: cannot tell which pod is the live primary ($live_primary_error); refusing to pick a primary. Exiting."
+    exit 1
+  fi
+  if ! is_empty "$live_primary_fqdn"; then
+    echo "follow the live primary $live_primary_fqdn reported by the pod itself."
+    primary="$live_primary_fqdn"
+    primary_port="$service_port"
+    return
+  fi
+  # Replicas that disagree on their primary (a failover that only partly
+  # propagated) leave no safe choice: the other pod may hold newer writes.
+  if ! is_empty "$peers_follow_current_pod" && ! is_empty "$peers_follow_other_pod"; then
+    echo "Error: no other pod is running as primary, $peers_follow_current_pod replicate from this pod but $peers_follow_other_pod from another; refusing to pick a primary. Exiting."
+    exit 1
+  fi
+  # The replicas still point at the primary that went away. When that is
+  # this pod (a restart during a rolling update), it takes the role back:
+  # following the default instead would make it a replica of one of its own
+  # replicas, and neither would ever serve as primary.
+  if ! is_empty "$peers_follow_current_pod"; then
+    current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
+    if is_empty "$current_pod_fqdn"; then
+      echo "Error: Failed to get current pod: $CURRENT_POD_NAME fqdn from redis pod fqdn list: $REDIS_POD_FQDN_LIST. Exiting."
+      exit 1
+    fi
+    echo "no other pod is running as primary and $peers_follow_current_pod replicate from this pod, take the primary role back."
+    primary="$current_pod_fqdn"
+    primary_port="$service_port"
+    return
+  fi
+  # They point at another pod that is not up as primary yet. Taking the
+  # default now could promote a replica that missed the latest writes; that
+  # pod takes the role back when it restarts.
+  if ! is_empty "$peers_follow_other_pod"; then
+    echo "Error: no other pod is running as primary and $peers_follow_other_pod replicate from a pod that is not; waiting for it rather than picking the default primary. Exiting."
+    exit 1
+  fi
+  echo "no other pod is running as primary, use default primary node."
+  get_default_initialize_primary_node
+  return
 }
 
 # Asks every other pod for its replication role. Returns 0 with live_primary_fqdn

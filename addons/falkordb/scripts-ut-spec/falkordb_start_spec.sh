@@ -1091,8 +1091,9 @@ Describe "FalkorDB Start Bash Script Tests"
       }
       Before "setup"
 
-      It "gets default primary node if SENTINEL_COMPONENT_NAME is not set"
+      It "gets default primary node if SENTINEL_COMPONENT_NAME is not set and there is no data"
         Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+        redis_data_dir_has_persisted_data() { return 1; }
         get_default_initialize_primary_node() {
           # shellcheck disable=SC2034
           primary="fake-primary"
@@ -1101,9 +1102,56 @@ Describe "FalkorDB Start Bash Script Tests"
         }
         When call init_or_get_primary_from_redis_sentinel
         The status should be success
-        The stdout should include "SENTINEL_COMPONENT_NAME env is not set, try to use default primary node"
+        The stdout should include "SENTINEL_COMPONENT_NAME env is not set and ./falkordb-data has no persisted data, use default primary node"
         The variable primary should eq "fake-primary"
         The variable primary_port should eq "fake-primary-port"
+      End
+
+      Context "and the pod has data"
+        setup_peers() {
+          CURRENT_POD_NAME="redis-1"
+          REDIS_COMPONENT_NAME="redis"
+          REDIS_POD_FQDN_LIST="redis-0.redis-headless.default,redis-1.redis-headless.default,redis-2.redis-headless.default"
+          REDIS_POD_NAME_LIST="redis-0,redis-1,redis-2"
+          service_port=6379
+        }
+        cleanup_peers() { unset CURRENT_POD_NAME REDIS_COMPONENT_NAME REDIS_POD_FQDN_LIST REDIS_POD_NAME_LIST; }
+        Before "setup_peers"
+        After "cleanup_peers"
+        redis_data_dir_has_persisted_data() { persisted_data_entry="dump.rdb"; return 0; }
+
+        It "follows a pod that runs as master, such as one promoted out of REPLICATION_MODE"
+          Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+          get_peer_replication_role() {
+            case "$1" in
+              redis-2.*) echo "master" ;;
+              *) echo "slave redis-2.redis-headless.default 6379" ;;
+            esac
+          }
+          When call init_or_get_primary_from_redis_sentinel
+          The status should be success
+          The stdout should include "follow the live primary redis-2.redis-headless.default"
+          The variable primary should eq "redis-2.redis-headless.default"
+          The variable primary_port should eq "6379"
+        End
+
+        It "takes the role back when the replicas still follow this pod"
+          Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+          get_peer_replication_role() { echo "slave redis-1.redis-headless.default 6379"; }
+          When call init_or_get_primary_from_redis_sentinel
+          The status should be success
+          The stdout should include "replicate from this pod, take the primary role back."
+          The variable primary should eq "redis-1.redis-headless.default"
+        End
+
+        It "takes the default when no other pod answers"
+          Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+          get_peer_replication_role() { :; }
+          When call init_or_get_primary_from_redis_sentinel
+          The status should be success
+          The stdout should include "no other pod is running as primary, use default primary node."
+          The variable primary should eq "redis-0.redis-headless.default"
+        End
       End
     End
 
@@ -1459,7 +1507,7 @@ Describe "FalkorDB Start Bash Script Tests"
           get_peer_replication_role() { echo "master"; }
           When run init_or_get_primary_from_redis_sentinel
           The status should be failure
-          The stdout should include "Error: cannot tell which pod is the live primary (both redis-0.redis-headless.default and redis-2.redis-headless.default run as master); refusing to pick a primary while sentinel monitors none. Exiting."
+          The stdout should include "Error: cannot tell which pod is the live primary (both redis-0.redis-headless.default and redis-2.redis-headless.default run as master); refusing to pick a primary. Exiting."
           The stdout should not include "default primary fallback called"
           The stderr should include "Function 'get_master_addr_by_name_from_sentinel' failed after 1 retries"
         End
