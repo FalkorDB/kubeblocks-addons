@@ -42,7 +42,19 @@ sentinel_failover_wait_delay_ms=1000
 # that never answers holds a round up no longer than this.
 sentinel_query_timeout_ms=2000
 service_port=${SERVICE_PORT:-6379}
-redis_server_process_name="redis-server"
+# The server binary the image names. FalkorDB 6 images set FALKORDB_SERVER=valkey
+# and ship valkey-server (with redis-server as a link to it); earlier images run
+# redis-server.
+falkordb_server_binary() {
+  if [ "${FALKORDB_SERVER:-}" = "valkey" ] && command -v valkey-server >/dev/null 2>&1; then
+    echo "valkey-server"
+  else
+    echo "redis-server"
+  fi
+}
+# A server started under a name keeps it as its process name, which is how
+# redis_server_pids finds it.
+redis_server_process_name="$(falkordb_server_binary)"
 redis_server_launcher_pid=""
 pending_server_signal=""
 proc_root="/proc"
@@ -805,7 +817,14 @@ check_current_pod_is_primary() {
 build_redis_server_start_cmd() {
   local module_path="${1:-/var/lib/falkordb/bin}"
   local extra_module_args="${FALKORDB_EXTRA_MODULES_ARGS:-}"
-  local exec_cmd="redis-server /etc/redis/redis.conf"
+  local exec_cmd="${redis_server_process_name} /etc/redis/redis.conf"
+  # Moving a FalkorDB 4 volume to FalkorDB 6: Valkey refuses the save files
+  # Redis 7.4 and later write unless their RDB version check is relaxed. The
+  # image's own entrypoint does the same for FALKORDB_REDIS_MIGRATION=1, which
+  # is set for one start only, until the data is saved in Valkey's format.
+  if [ "${FALKORDB_REDIS_MIGRATION:-0}" = "1" ] && [ "${redis_server_process_name}" = "valkey-server" ]; then
+    exec_cmd="$exec_cmd --rdb-version-check relaxed"
+  fi
   if [ -f "${module_path}/falkordb.so" ]; then
     exec_cmd="$exec_cmd --loadmodule ${module_path}/falkordb.so ${FALKORDB_ARGS} ${extra_module_args}"
   fi
