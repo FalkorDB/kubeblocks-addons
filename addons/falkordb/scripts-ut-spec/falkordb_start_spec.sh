@@ -1597,6 +1597,45 @@ Describe "FalkorDB Start Bash Script Tests"
     End
   End
 
+  Describe "falkordb_server_binary()"
+    bin_dir="./falkordb-server-bin"
+
+    server_bin_setup() {
+      saved_path="$PATH"
+      mkdir -p "$bin_dir"
+      printf '#!/bin/sh\n' > "$bin_dir/valkey-server"
+      chmod +x "$bin_dir/valkey-server"
+    }
+    Before 'server_bin_setup'
+
+    server_bin_un_setup() {
+      PATH="$saved_path"
+      rm -rf "$bin_dir"
+      unset FALKORDB_SERVER
+    }
+    After 'server_bin_un_setup'
+
+    It "runs valkey-server on an image that names it"
+      export FALKORDB_SERVER="valkey"
+      PATH="$bin_dir:$PATH"
+      When call falkordb_server_binary
+      The stdout should eq "valkey-server"
+    End
+
+    It "runs redis-server on an image that names no server"
+      PATH="$bin_dir:$PATH"
+      When call falkordb_server_binary
+      The stdout should eq "redis-server"
+    End
+
+    It "runs redis-server when the image names valkey but has no valkey-server"
+      export FALKORDB_SERVER="valkey"
+      PATH="/nonexistent"
+      When call falkordb_server_binary
+      The stdout should eq "redis-server"
+    End
+  End
+
   Describe "build_redis_server_start_cmd()"
     module_dir="./falkordb-module"
 
@@ -1634,6 +1673,14 @@ Describe "FalkorDB Start Bash Script Tests"
       When call build_redis_server_start_cmd "$module_dir"
       The status should be success
       The stdout should eq "redis-server /etc/redis/redis.conf"
+    End
+
+    It "starts the server the image names"
+      redis_server_process_name="valkey-server"
+      export FALKORDB_ARGS="THREAD_COUNT 4"
+      When call build_redis_server_start_cmd "$module_dir"
+      The status should be success
+      The stdout should start with "valkey-server /etc/redis/redis.conf --loadmodule $module_dir/falkordb.so"
     End
   End
 

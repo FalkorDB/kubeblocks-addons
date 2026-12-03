@@ -42,7 +42,19 @@ sentinel_failover_wait_delay_ms=1000
 # that never answers holds a round up no longer than this.
 sentinel_query_timeout_ms=2000
 service_port=${SERVICE_PORT:-6379}
-redis_server_process_name="redis-server"
+# The server binary the image names. FalkorDB 6 images set FALKORDB_SERVER=valkey
+# and ship valkey-server (with redis-server as a link to it); earlier images run
+# redis-server.
+falkordb_server_binary() {
+  if [ "${FALKORDB_SERVER:-}" = "valkey" ] && command -v valkey-server >/dev/null 2>&1; then
+    echo "valkey-server"
+  else
+    echo "redis-server"
+  fi
+}
+# A server started under a name keeps it as its process name, which is how
+# redis_server_pids finds it.
+redis_server_process_name="$(falkordb_server_binary)"
 redis_server_launcher_pid=""
 pending_server_signal=""
 proc_root="/proc"
@@ -805,7 +817,7 @@ check_current_pod_is_primary() {
 build_redis_server_start_cmd() {
   local module_path="${1:-/var/lib/falkordb/bin}"
   local extra_module_args="${FALKORDB_EXTRA_MODULES_ARGS:-}"
-  local exec_cmd="redis-server /etc/redis/redis.conf"
+  local exec_cmd="${redis_server_process_name} /etc/redis/redis.conf"
   if [ -f "${module_path}/falkordb.so" ]; then
     exec_cmd="$exec_cmd --loadmodule ${module_path}/falkordb.so ${FALKORDB_ARGS} ${extra_module_args}"
   fi
