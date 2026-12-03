@@ -903,11 +903,13 @@ fdb_custom_ops_logs() {
     kubectl logs -n "$namespace" "job/$job" --all-containers --tail=200 2>&1 || true
   done
   # An action whose workload type is Pod runs in a bare Pod named after its
-  # OpsRequest, not in a Job.
+  # OpsRequest, not in a Job: KubeBlocks puts a hash before the name, but match
+  # it at the start too.
   for ops in $(kubectl get opsrequest -n "$namespace" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
     for pod in $(kubectl get pods -n "$namespace" \
-      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -F -- "-$ops-" || true); do
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' |
+      awk -v ops="$ops" 'index($0, ops "-") == 1 || index($0, "-" ops "-") > 0'); do
       echo "=== pod/$pod ==="
       kubectl logs -n "$namespace" "pod/$pod" --all-containers --tail=200 2>&1 || true
     done
