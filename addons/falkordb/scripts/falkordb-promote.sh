@@ -57,13 +57,32 @@ info_field() {
   printf '%s\n' "$1" | tr -d '\r' | awk -F: -v key="$2" '$1 == key { print $2; exit }'
 }
 
-# acl_lacks_replicaof <host> <user>: the account exists and is denied SLAVEOF
-# or REPLICAOF, as REPLICATION_MODE leaves it. One already granted them, by an
+# acl_lacks_replicaof <host> <user>: the account exists and may not run
+# SLAVEOF or REPLICAOF, as REPLICATION_MODE leaves it: the sentinel account is
+# an allowlist (-@all ...) without them, and the passwordless default user
+# denies them (+@all -slaveof -replicaof). One that already may, after an
 # earlier run that got that far, isn't this run's to grant or take back.
 acl_lacks_replicaof() {
-  local account
+  local account commands
   account=$(promote_cli "$1" ACL GETUSER "$2" 2>/dev/null | tr -d '\r') || account=""
-  ! is_empty "$account" && [[ "$account" == *-slaveof* || "$account" == *-replicaof* ]]
+  is_empty "$account" && return 1
+  # ACL GETUSER prints each field's name on a line and its value on the next.
+  commands=$(printf '%s\n' "$account" | awk 'previous == "commands" { print; exit } { previous = $0 }')
+  ! acl_allows "$commands" slaveof || ! acl_allows "$commands" replicaof
+}
+
+# acl_allows <rules> <command>: whether the rules, applied in order as Redis
+# does, leave the command allowed. SLAVEOF and REPLICAOF belong to @admin,
+# @dangerous and @slow.
+acl_allows() {
+  local rule allowed=false
+  for rule in $1; do
+    case "$rule" in
+      +@all | +@admin | +@dangerous | +@slow | "+$2") allowed=true ;;
+      -@all | -@admin | -@dangerous | -@slow | "-$2") allowed=false ;;
+    esac
+  done
+  $allowed
 }
 
 # promote_cli_ok <host> <args...>: runs a command that must answer OK.

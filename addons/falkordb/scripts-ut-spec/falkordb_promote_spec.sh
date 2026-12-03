@@ -21,6 +21,7 @@ Describe "falkordb-promote.sh"
   cleanup_library() { rm -f $common_library_file; }
   AfterAll "cleanup_library"
 
+  SENTINEL_RULES="-@all +multi +ping +exec +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill"
   P0="graph-falkordb-0.graph-falkordb-headless.ns.svc"
   P1="graph-falkordb-1.graph-falkordb-headless.ns.svc"
   P2="graph-falkordb-2.graph-falkordb-headless.ns.svc"
@@ -33,8 +34,11 @@ Describe "falkordb-promote.sh"
     echo "down" > "$STATE/$1.link"
     echo "fenced.invalid 6379" > "$STATE/$1.master"
     echo 0 > "$STATE/$1.priority"
-    echo "-slaveof -replicaof" > "$STATE/$1.acl-default"
-    echo "-slaveof -replicaof" > "$STATE/$1.acl-kbreplicator-sentinel"
+    # What ACL GETUSER reports for the accounts falkordb-start.sh writes in
+    # REPLICATION_MODE: the default user without a password, and the
+    # sentinel account, an allowlist without +slaveof.
+    echo "+@all -slaveof -replicaof" > "$STATE/$1.acl-default"
+    echo "$SENTINEL_RULES" > "$STATE/$1.acl-kbreplicator-sentinel"
   }
   # granted <fqdn> <user>: the account already has SLAVEOF and REPLICAOF.
   granted() { echo "+@all" > "$STATE/$1.acl-$2"; }
@@ -73,8 +77,10 @@ Describe "falkordb-promote.sh"
           printf 'flags\ncommands\n%s\n' "$(cat "$STATE/$host.acl-$3")"
         fi
         ;;
-      "ACL SETUSER "*" +slaveof +replicaof") echo "+@all" > "$STATE/$host.acl-$3"; echo OK ;;
-      "ACL SETUSER "*" -slaveof -replicaof") echo "-slaveof -replicaof" > "$STATE/$host.acl-$3"; echo OK ;;
+      "ACL SETUSER "*" +slaveof +replicaof" | "ACL SETUSER "*" -slaveof -replicaof")
+        echo "$(cat "$STATE/$host.acl-$3") $4 $5" > "$STATE/$host.acl-$3"
+        echo OK
+        ;;
       "CONFIG GET replica-priority") printf 'replica-priority\n%s\n' "$(cat "$STATE/$host.priority")" ;;
       "CONFIG SET replica-priority "*) echo "$4" > "$STATE/$host.priority"; echo OK ;;
       *) echo OK ;;
@@ -309,7 +315,7 @@ Describe "falkordb-promote.sh"
     The contents of file "$STATE/$P2.master" should eq "fenced.invalid 6379"
     The result of function calls should include "$P1 CONFIG SET replica-priority 0"
     The contents of file "$STATE/$P1.priority" should eq "0"
-    The contents of file "$STATE/$P2.acl-kbreplicator-sentinel" should eq "-slaveof -replicaof"
+    The contents of file "$STATE/$P2.acl-kbreplicator-sentinel" should eq "$SENTINEL_RULES +slaveof +replicaof -slaveof -replicaof"
     The result of function calls should include "$P2 ACL SETUSER kbreplicator-sentinel -slaveof -replicaof"
     The result of function calls should include "sentinel s-0.sent SENTINEL REMOVE graph-falkordb"
     The result of function calls should include "sentinel s-1.sent SENTINEL REMOVE graph-falkordb"
@@ -341,6 +347,7 @@ Describe "falkordb-promote.sh"
     The contents of file "$STATE/$P1.priority" should eq "100"
     The contents of file "$STATE/$P1.acl-default" should eq "+@all"
     The contents of file "$STATE/$P1.acl-kbreplicator-sentinel" should eq "+@all"
+    The result of function calls should not include "+slaveof"
     The result of function calls should not include "replica-priority 0"
     The result of function calls should not include "-slaveof"
     The result of function calls should not include "sentinel s-0.sent SENTINEL REMOVE"
@@ -390,5 +397,45 @@ Describe "falkordb-promote.sh"
     The stderr should include "didn't catch up"
     The result of function calls should include "$P0 ACL SETUSER default -slaveof -replicaof"
     The result of function calls should include "$P1 ACL SETUSER default -slaveof -replicaof"
+  End
+  Describe "acl_lacks_replicaof()"
+    getuser() { printf 'flags\non\ncommands\n%s\nkeys\n~*\n' "$RULES"; }
+    promote_cli() { [ -n "${RULES:-}" ] && getuser; return 0; }
+
+    It "takes the sentinel allowlist REPLICATION_MODE leaves as lacking"
+      RULES="$SENTINEL_RULES"
+      When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
+      The status should be success
+    End
+
+    It "takes the sentinel account of a cluster outside REPLICATION_MODE, with +slaveof only, as lacking REPLICAOF"
+      RULES="-@all +multi +slaveof +ping +exec"
+      When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
+      The status should be success
+    End
+
+    It "takes the passwordless default user REPLICATION_MODE leaves as lacking"
+      RULES="+@all -slaveof -replicaof"
+      When call acl_lacks_replicaof "$P0" default
+      The status should be success
+    End
+
+    It "takes an account granted both, or all of @admin, as not lacking"
+      RULES="$SENTINEL_RULES +slaveof +replicaof"
+      When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
+      The status should be failure
+    End
+
+    It "applies the rules in order"
+      RULES="-@all +@admin -replicaof +replicaof"
+      When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
+      The status should be failure
+    End
+
+    It "takes an account that doesn't exist as nothing to grant"
+      RULES=""
+      When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
+      The status should be failure
+    End
   End
 End
