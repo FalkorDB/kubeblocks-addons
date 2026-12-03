@@ -180,6 +180,17 @@ spec:
                 exit 1
               fi
 
+              # While the lowest ordinal doesn't answer, the next one takes the
+              # role, so the primary Service keeps an endpoint. CLIENT PAUSE
+              # keeps ordinal 0 running but deaf to the other pods' PING. A
+              # paused server postpones CLIENT UNPAUSE too, so the pause runs
+              # out on its own, and the pod has no liveness probe to restart it.
+              fdb_cli "$NAMESPACE" fdb-fol-falkordb-0 CLIENT PAUSE 40000 ALL >/dev/null
+              holder_is() { [ "$(fdb_primary "$NAMESPACE" fdb-fol falkordb 2>/dev/null)" = "$1" ]; }
+              FDB_RETRY_DELAY=2 FDB_RETRIES=15 \
+                fdb_retry "the primary role to move to ordinal 1" holder_is fdb-fol-falkordb-1 || exit 1
+              fdb_retry "the primary role to come back to ordinal 0" holder_is fdb-fol-falkordb-0 || exit 1
+
               for sentinel in $(fdb_pods "$NAMESPACE" fdb-fol falkordb-sent); do
                 count="$(fdb_sentinel_master_count "$NAMESPACE" "$sentinel")" || exit 1
                 if [ "$count" -ne 0 ]; then

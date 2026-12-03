@@ -1606,9 +1606,11 @@ In either mode:
   `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
   a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a
   Sentinel that couldn't be asked can't redirect a pod either;
-- the pod with the lowest ordinal holds the `primary` role, because KubeBlocks
-  needs one to finish provisioning. It's a replica like the others and takes
-  no writes. Switchover and registering to Sentinel do nothing.
+- the pod with the lowest ordinal that answers `PING` holds the `primary`
+  role, because KubeBlocks needs one to finish provisioning and the primary
+  Service needs an endpoint: ordinal 0, or the next pod while ordinal 0 is
+  down. It's a replica like the others and takes no writes. Switchover and
+  registering to Sentinel do nothing.
 
 A fenced cluster keeps its data, so it is the state to put a former primary in
 before deciding what to do with it. Changing the mode or the source restarts
@@ -1621,9 +1623,11 @@ and `standalone` topologies; sharded clusters don't support it.
 `REPLICAOF` stays available, so an operator can promote a pod by hand in an
 emergency. Fence the cluster first: until `REPLICATION_MODE` is taken away, a
 pod that restarts goes back to what it says, and a follower would resync from
-the source and drop the writes it took. Promote the pod with the lowest
-ordinal, which already holds the `primary` role, with `REPLICAOF NO ONE`, then
-point the other pods at it with `REPLICAOF`. Sentinel doesn't monitor it until
+the source and drop the writes it took. Promote the pod that holds the
+`primary` role, ordinal 0 unless it's down, with `REPLICAOF NO ONE`, then
+point the other pods at it with `REPLICAOF`. If a pod with a lower ordinal
+comes back, it takes the role, and the primary Service with it, without
+taking writes. Sentinel doesn't monitor it until
 it is registered again, so nothing fails it over meanwhile.
 On a cluster without a password, Sentinel connects as the default user, so in
 either mode that user can't run `REPLICAOF` or `SLAVEOF` either: run
