@@ -62,13 +62,28 @@ info_field() {
 # an allowlist (-@all ...) without them, and the passwordless default user
 # denies them (+@all -slaveof -replicaof). One that already may, after an
 # earlier run that got that far, isn't this run's to grant or take back.
+# Returns 0 when it lacks them, 1 when it has them or doesn't exist (a nil
+# reply), and 2, saying why, when the account can't be read.
 acl_lacks_replicaof() {
-  local account commands
-  account=$(promote_cli "$1" ACL GETUSER "$2" 2>/dev/null | tr -d '\r') || account=""
+  local account commands status=0
+  account=$(promote_cli "$1" ACL GETUSER "$2" 2>&1) || status=$?
+  account=$(printf '%s' "$account" | tr -d '\r')
+  if [ "$status" -ne 0 ] || is_error_reply "$account"; then
+    echo "Error: can't read the $2 account on $1 (exit $status): ${account:-no reply}." >&2
+    return 2
+  fi
   is_empty "$account" && return 1
   # ACL GETUSER prints each field's name on a line and its value on the next.
   commands=$(printf '%s\n' "$account" | awk 'previous == "commands" { print; exit } { previous = $0 }')
   ! acl_allows "$commands" slaveof || ! acl_allows "$commands" replicaof
+}
+
+# is_error_reply <output>: whether redis-cli's output is an error reply (an
+# upper-case code, after "(error) " when it writes to a terminal) or a message
+# of its own, such as "Could not connect", rather than a value.
+is_error_reply() {
+  local first="${1%%$'\n'*}"
+  [[ "${first#(error) }" =~ ^[A-Z][A-Z_-]+( |$) ]] || [[ "$first" == "Could not connect"* || "$first" == "Error:"* ]]
 }
 
 # acl_allows <rules> <command>: whether the rules, applied in order as Redis
@@ -209,8 +224,12 @@ promote() {
   sentinel_granted_pods=""
   registered_sentinels=""
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    local lacks
     for fqdn in "${!pod_role[@]}"; do
-      acl_lacks_replicaof "$fqdn" default || continue
+      lacks=0
+      acl_lacks_replicaof "$fqdn" default || lacks=$?
+      [ "$lacks" -eq 2 ] && { revoke_grants; return 1; }
+      [ "$lacks" -eq 1 ] && continue
       granted_pods="${granted_pods:+$granted_pods }$fqdn"
       promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || { revoke_grants; return 1; }
     done
@@ -304,10 +323,17 @@ promote_target() {
   for fqdn in "${!pod_role[@]}"; do
     # Recorded only when this run changes it, with what it was, so a run
     # after one that succeeded doesn't put a working cluster back to 0.
-    local priority
-    priority=$(promote_cli "$fqdn" CONFIG GET replica-priority 2>/dev/null | tr -d '\r' | sed -n 2p) || priority=""
+    local reply priority status=0
+    reply=$(promote_cli "$fqdn" CONFIG GET replica-priority 2>&1) || status=$?
+    reply=$(printf '%s' "$reply" | tr -d '\r')
+    priority=$(printf '%s\n' "$reply" | sed -n 2p)
+    # Two lines, the name and a number: anything else can't be put back.
+    if [ "$status" -ne 0 ] || [ "$(printf '%s\n' "$reply" | sed -n 1p)" != replica-priority ] || [[ ! "$priority" =~ ^[0-9]+$ ]]; then
+      echo "Error: can't read replica-priority on $fqdn (exit $status): ${reply:-no reply}." >&2
+      return 1
+    fi
     if [ "$priority" != 100 ]; then
-      prev_priority[$fqdn]="${priority:-0}"
+      prev_priority[$fqdn]="$priority"
       priority_pods="$priority_pods $fqdn"
       promote_cli_ok "$fqdn" CONFIG SET replica-priority 100 || return 1
     fi
@@ -329,8 +355,12 @@ promote_target() {
 register_promoted_pod() {
   local fqdn sentinel master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
   local sentinel_user="${REDIS_SENTINEL_USER:-kbreplicator-sentinel}"
+  local lacks
   for fqdn in "${!pod_role[@]}"; do
-    if acl_lacks_replicaof "$fqdn" "$sentinel_user"; then
+    lacks=0
+    acl_lacks_replicaof "$fqdn" "$sentinel_user" || lacks=$?
+    [ "$lacks" -eq 2 ] && return 1
+    if [ "$lacks" -eq 0 ]; then
       sentinel_granted_pods="$sentinel_granted_pods $fqdn"
       promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" +slaveof +replicaof || return 1
     fi

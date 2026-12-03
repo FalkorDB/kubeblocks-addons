@@ -398,6 +398,34 @@ Describe "falkordb-promote.sh"
     The result of function calls should include "$P0 ACL SETUSER default -slaveof -replicaof"
     The result of function calls should include "$P1 ACL SETUSER default -slaveof -replicaof"
   End
+  It "fails, granting nothing, when an account can't be read"
+    REDIS_DEFAULT_PASSWORD=""
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    acl_lacks_replicaof() {
+      [ "$1" = "$P1" ] && { echo "Error: can't read the default account on $1" >&2; return 2; }
+      return 0
+    }
+    When call promote
+    The status should be failure
+    The stdout should include "role slave"
+    The stderr should include "can't read the default account on $P1"
+    The result of function calls should not include "REPLICAOF"
+  End
+
+  It "fails and puts back what it changed when a priority can't be read"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    echo "" > "$STATE/$P2.priority"
+    When call promote
+    The status should be failure
+    The stdout should include "runs as master"
+    The stderr should include "can't read replica-priority on $P2"
+    The contents of file "$STATE/$P0.role" should eq "slave"
+    The contents of file "$STATE/$P0.master" should eq "fenced.invalid 6379"
+  End
+
   Describe "acl_lacks_replicaof()"
     getuser() { printf 'flags\non\ncommands\n%s\nkeys\n~*\n' "$RULES"; }
     promote_cli() { [ -n "${RULES:-}" ] && getuser; return 0; }
@@ -435,7 +463,21 @@ Describe "falkordb-promote.sh"
     It "takes an account that doesn't exist as nothing to grant"
       RULES=""
       When call acl_lacks_replicaof "$P0" kbreplicator-sentinel
-      The status should be failure
+      The status should eq 1
+    End
+
+    It "says so, apart from both, when the account can't be read"
+      promote_cli() { echo "NOPERM User default has no permissions to run the 'acl|getuser' command"; }
+      When call acl_lacks_replicaof "$P0" default
+      The status should eq 2
+      The stderr should include "can't read the default account on $P0"
+    End
+
+    It "takes a connection that fails as unreadable too"
+      promote_cli() { echo "Could not connect to Redis at $P0:6379: Connection refused"; return 1; }
+      When call acl_lacks_replicaof "$P0" default
+      The status should eq 2
+      The stderr should include "exit 1"
     End
   End
 End
