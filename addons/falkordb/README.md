@@ -191,6 +191,51 @@ kubectl get cd falkordb -oyaml | yq '.spec.topologies[] | select(.name=="replica
 The same order applies to updates, including starting a stopped cluster: a
 FalkorDB replica with data refuses to start while no Sentinel is up.
 
+#### Sentinel settings
+
+The Sentinels monitor the primary with the settings below. Set them for one
+database through `env` on its FalkorDB (data) component, when the cluster is
+created. KubeBlocks adds that env to every container of the component, the
+lifecycle actions included, and the `postProvision` action registers the
+primary with these values:
+
+| Env | Sentinel setting | Default |
+|---|---|---|
+| `SENTINEL_QUORUM` | quorum, in `SENTINEL monitor` | `2` |
+| `SENTINEL_DOWN_AFTER_MILLISECONDS` | `down-after-milliseconds` | `30000` |
+| `SENTINEL_FAILOVER_TIMEOUT` | `failover-timeout` (ms) | `60000` |
+| `SENTINEL_PARALLEL_SYNCS` | `parallel-syncs` | `1` |
+
+```yaml
+# snippet of cluster.yaml
+spec:
+  componentSpecs:
+    - name: falkordb
+      env:
+        - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+          value: "30000"
+```
+
+Each value has to be a positive integer of at most 2147483647; any other value
+fails the registration, so the cluster does not come up with a setting nobody
+asked for. Keep the quorum at most the number of Sentinels, or no failover can
+ever happen.
+
+`down-after-milliseconds` is how long the primary has to stay unreachable
+before it is failed over. The 30 s default rides out a primary that restarts:
+it is back in about 5 s, and with a shorter time Sentinel fails it over just
+after it has restarted and taken writes, which the failover then discards. A
+primary that is really gone (a lost node) is failed over about 30 s after it
+went.
+
+The settings are applied when the cluster is created. A Sentinel that joins
+later, or one rebuilt with the `falkordb-register-to-sentinel` OpsDefinition,
+copies them from the Sentinels already running, so a change made later with
+`SENTINEL SET` on every Sentinel is kept. The start and switchover scripts
+read `down-after-milliseconds` from the Sentinels and use the env only when
+none answers; the switchover watches a failover for `SENTINEL_FAILOVER_TIMEOUT`
+and 15 s more.
+
 #### Move a replication cluster to another addon version
 
 Each addon version installs its own ComponentDefinitions, such as

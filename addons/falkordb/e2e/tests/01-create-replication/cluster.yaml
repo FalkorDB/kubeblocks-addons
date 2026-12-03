@@ -10,6 +10,17 @@ spec:
     - name: falkordb
       disableExporter: true
       replicas: 2
+      # The sentinel settings a database is created with, as FalkorDB Enterprise
+      # sets them. None is the addon's default, so each one shows it was applied.
+      env:
+        - name: SENTINEL_QUORUM
+          value: "3"
+        - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+          value: "20000"
+        - name: SENTINEL_FAILOVER_TIMEOUT
+          value: "90000"
+        - name: SENTINEL_PARALLEL_SYNCS
+          value: "2"
       resources:
         limits:
           cpu: '0.5'

@@ -25,9 +25,9 @@ declare -A ORIGINAL_PRIORITIES
 redis_service_port=${SERVICE_PORT:-6379}
 # Writes on the old primary stay paused for no longer than sentinel's node-down
 # timeout, down-after-milliseconds: in an HA setup a longer pause is downtime.
-# It is read from sentinel, and this, the value the addon registers (the chart
-# value sentinelDownAfterMilliseconds, passed as SENTINEL_DOWN_AFTER_MILLISECONDS),
-# is used when it cannot be. The pause ends as soon as the old primary is demoted,
+# It is read from sentinel, and this, the value the addon registers (the
+# SENTINEL_DOWN_AFTER_MILLISECONDS env of the Cluster, or 30000), is used when
+# it cannot be. The pause ends as soon as the old primary is demoted,
 # so this only bounds it.
 default_down_after_ms=30000
 # at most 2^31-1: it is added to timestamps in signed arithmetic
@@ -38,8 +38,13 @@ write_pause_ms=""
 # when the pause ends (in ms since the epoch), while writes are paused
 fence_deadline_ms=""
 # how long a failover that has not switched by the end of the pause is still
-# watched: sentinel's failover-timeout (60 s) and a little more
-failover_watch_seconds=75
+# watched: sentinel's failover-timeout (SENTINEL_FAILOVER_TIMEOUT, the value the
+# addon registers, 60 s by default) and 15 s more
+sentinel_failover_timeout_ms=60000
+if [[ "${SENTINEL_FAILOVER_TIMEOUT:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_FAILOVER_TIMEOUT" -le 2147483647 ]; then
+  sentinel_failover_timeout_ms=$SENTINEL_FAILOVER_TIMEOUT
+fi
+failover_watch_seconds=$(( (sentinel_failover_timeout_ms + 999) / 1000 + 15 ))
 new_primary_host=""
 new_primary_port=""
 # bounds every redis-cli call; while writes are paused, the time left caps it
@@ -54,10 +59,11 @@ default_replica_priority=100
 # KubeBlocks can start the action again before the first run has ended; runs in
 # this container take this lock in turn, so a second run sees what the first did.
 switchover_lock_file=/tmp/falkordb-switchover.lock
-# A run takes at most about 450 s: setting the priorities with retries, the
-# paused failover and its watch, up to 300 s for the result, and the recovery.
-# A run that waits longer than this for the lock fails, and KubeBlocks retries.
-switchover_lock_wait_seconds=600
+# A run takes at most about 375 s plus the failover watch (75 s by default):
+# setting the priorities with retries, the paused failover and its watch, up to
+# 300 s for the result, and the recovery. A run that waits longer than this for
+# the lock fails, and KubeBlocks retries.
+switchover_lock_wait_seconds=$(( 525 + failover_watch_seconds ))
 # pods whose replica-priority could not be read when the run restored them
 priority_unread_pods=()
 # bounds each read of a pod's replica-priority: a pod that does not answer would

@@ -27,14 +27,33 @@ test || __() {
 # Set by the falkordb-register-to-sentinel OpsDefinition after a sentinel pod was
 # rebuilt: only that sentinel is registered, the others already monitor the master.
 REBUILD_SENTINEL_POD_NAME=${REBUILD_SENTINEL_POD_NAME:-""}
-# Sentinel's down-after-milliseconds, the time a primary must stay unreachable
-# before it is failed over, comes from the chart value
-# sentinelDownAfterMilliseconds. 30 s rides out a primary that restarts (it is
-# back in about 5 s): with a shorter time sentinel fails over a primary that has
-# already restarted and taken writes, and those writes are lost. A rebuilt
-# sentinel takes the value its peers have instead (see register_to_rebuilt_sentinel).
+# The settings sentinel monitors the primary with. Each can be set for one
+# database through an env var in the Cluster's componentSpecs[].env, which
+# KubeBlocks adds to every container of the component, the lifecycle actions'
+# included:
+#   SENTINEL_QUORUM                   sentinels that must agree the primary is down (2)
+#   SENTINEL_DOWN_AFTER_MILLISECONDS  how long it must stay unreachable first (30000)
+#   SENTINEL_FAILOVER_TIMEOUT         failover-timeout in milliseconds (60000)
+#   SENTINEL_PARALLEL_SYNCS           replicas resynced at once after a failover (1)
+# 30 s down-after rides out a primary that restarts (it is back in about 5 s):
+# with a shorter time sentinel fails over a primary that has already restarted
+# and taken writes, and those writes are lost. A value that is not a positive
+# integer of at most 2147483647 fails the registration rather than being ignored.
+default_sentinel_quorum=2
 default_sentinel_down_after_ms=30000
-sentinel_down_after_ms=""
+default_sentinel_failover_timeout_ms=60000
+default_sentinel_parallel_syncs=1
+# Set by the falkordb-register-to-sentinel OpsDefinition: the database already
+# runs, so the settings the established sentinels have win over the env, which
+# may predate a change made to them since (see load_established_sentinel_settings).
+KEEP_ESTABLISHED_SENTINEL_SETTINGS=${KEEP_ESTABLISHED_SENTINEL_SETTINGS:-"false"}
+# The settings read from an established sentinel, in established_<field> with
+# the dashes of the sentinel field name as underscores (no associative array, so
+# that the script still parses in bash 3).
+established_quorum=""
+established_down_after_milliseconds=""
+established_failover_timeout=""
+established_parallel_syncs=""
 redis_announce_host_value=""
 redis_announce_port_value=""
 redis_default_service_port=${SERVICE_PORT:-6379}
@@ -138,23 +157,70 @@ parse_redis_primary_announce_addr() {
   fi
 }
 
-# Prints the down-after-milliseconds to register: sentinel_down_after_ms when it
-# was set (from a peer), else SENTINEL_DOWN_AFTER_MILLISECONDS, else the default.
-# A value that is not a positive integer of at most 2147483647 (2^31-1) is
-# ignored with a warning.
-resolve_sentinel_down_after_ms() {
-  local candidate
-  for candidate in "$sentinel_down_after_ms" "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}"; do
-    if is_empty "$candidate"; then
-      continue
-    fi
-    if [[ "$candidate" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$candidate" -le 2147483647 ]; then
-      echo "$candidate"
-      return 0
-    fi
-    echo "Warning: ignoring down-after-milliseconds '$candidate', not a positive integer of at most 2147483647" >&2
+# the sentinel fields this script sets for the master it registers
+sentinel_setting_fields=(quorum down-after-milliseconds failover-timeout parallel-syncs)
+
+# A positive integer of at most 2147483647 (2^31-1): the start and switchover
+# scripts add the times to millisecond timestamps in signed arithmetic.
+is_valid_sentinel_setting() {
+  [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$1" -le 2147483647 ]
+}
+
+# usage: sentinel_setting_env_name <field>
+sentinel_setting_env_name() {
+  case $1 in
+    quorum) echo "SENTINEL_QUORUM" ;;
+    down-after-milliseconds) echo "SENTINEL_DOWN_AFTER_MILLISECONDS" ;;
+    failover-timeout) echo "SENTINEL_FAILOVER_TIMEOUT" ;;
+    parallel-syncs) echo "SENTINEL_PARALLEL_SYNCS" ;;
+    *) echo "Error: unknown sentinel setting $1" >&2; return 1 ;;
+  esac
+}
+
+# usage: sentinel_setting_default <field>
+sentinel_setting_default() {
+  case $1 in
+    quorum) echo "$default_sentinel_quorum" ;;
+    down-after-milliseconds) echo "$default_sentinel_down_after_ms" ;;
+    failover-timeout) echo "$default_sentinel_failover_timeout_ms" ;;
+    parallel-syncs) echo "$default_sentinel_parallel_syncs" ;;
+    *) echo "Error: unknown sentinel setting $1" >&2; return 1 ;;
+  esac
+}
+
+# usage: resolve_sentinel_setting <field>
+# Prints the value to register: the one the established sentinels have (only
+# set when KEEP_ESTABLISHED_SENTINEL_SETTINGS is true), else the env var's,
+# else the default. Fails for an env value that is not valid.
+resolve_sentinel_setting() {
+  local field=$1 env_name value established_var
+  established_var="established_${field//-/_}"
+  value="${!established_var:-}"
+  if ! is_empty "$value"; then
+    echo "$value"
+    return 0
+  fi
+  env_name=$(sentinel_setting_env_name "$field") || return 1
+  value="${!env_name:-}"
+  if is_empty "$value"; then
+    sentinel_setting_default "$field"
+    return
+  fi
+  if ! is_valid_sentinel_setting "$value"; then
+    echo "Error: $env_name='$value' is not a positive integer of at most 2147483647" >&2
+    return 1
+  fi
+  echo "$value"
+}
+
+# Checks every setting before any sentinel is touched, so that a bad value
+# fails the registration instead of leaving the sentinels half configured.
+validate_sentinel_settings() {
+  local field failed=0
+  for field in "${sentinel_setting_fields[@]}"; do
+    resolve_sentinel_setting "$field" > /dev/null || failed=1
   done
-  echo "$default_sentinel_down_after_ms"
+  return $failed
 }
 
 construct_sentinel_sub_command() {
@@ -163,18 +229,15 @@ construct_sentinel_sub_command() {
   local redis_primary_host=$3
   local redis_primary_port=$4
 
+  local value
   case $command in
     "monitor")
-      echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
+      value=$(resolve_sentinel_setting quorum) || return 1
+      echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port $value"
       ;;
-    "down-after-milliseconds")
-      echo "SENTINEL set $master_name down-after-milliseconds $(resolve_sentinel_down_after_ms)"
-      ;;
-    "failover-timeout")
-      echo "SENTINEL set $master_name failover-timeout 60000"
-      ;;
-    "parallel-syncs")
-      echo "SENTINEL set $master_name parallel-syncs 1"
+    "down-after-milliseconds"|"failover-timeout"|"parallel-syncs")
+      value=$(resolve_sentinel_setting "$command") || return 1
+      echo "SENTINEL set $master_name $command $value"
       ;;
     "auth-user")
       echo "SENTINEL set $master_name auth-user $REDIS_SENTINEL_USER"
@@ -281,17 +344,10 @@ register_to_sentinel() {
   if is_empty "$master_addr"; then
     echo "Sentinel is not monitoring $master_name. Registering it..."
     # Register the FalkorDB primary with Sentinel
-    sentinel_monitor_cmd="SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
+    sentinel_monitor_cmd=$(construct_sentinel_sub_command "monitor" "$master_name" "$redis_primary_host" "$redis_primary_port") || exit 1
     call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_monitor_cmd" || exit 1
   else
     echo "Sentinel is already monitoring $master_name at $master_addr. Skipping monitor registration."
-    # Re-registering must not change the failover time a database already
-    # has, which may be another value than the chart's current default.
-    local existing_down_after_ms
-    existing_down_after_ms=$(query_sentinel_down_after_ms "$sentinel_host" "$master_name")
-    if ! is_empty "$existing_down_after_ms"; then
-      local sentinel_down_after_ms="$existing_down_after_ms"
-    fi
   fi
   #configure the FalkorDB primary with Sentinel
   sentinel_configure_commands=("down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
@@ -300,7 +356,7 @@ register_to_sentinel() {
   fi
   for cmd in "${sentinel_configure_commands[@]}"
   do
-    sentinel_cli_cmd=$(construct_sentinel_sub_command "$cmd" "$master_name" "$redis_primary_host" "$redis_primary_port")
+    sentinel_cli_cmd=$(construct_sentinel_sub_command "$cmd" "$master_name" "$redis_primary_host" "$redis_primary_port") || exit 1
     if [ -n "$sentinel_cli_cmd" ]; then
        call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_cli_cmd" || exit 1
     fi
@@ -374,6 +430,11 @@ register_to_sentinel_wrapper() {
     master_name="$CUSTOM_SENTINEL_MASTER_NAME"
   fi
   sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
+  load_established_sentinel_settings
+  if ! validate_sentinel_settings; then
+    echo "Error: invalid sentinel settings, not registering $master_name." >&2
+    return 1
+  fi
   if ! is_empty "$REBUILD_SENTINEL_POD_NAME"; then
     register_to_rebuilt_sentinel
     return $?
@@ -423,16 +484,16 @@ query_sentinel_master_addr() {
   echo "$host $port"
 }
 
-# usage: query_sentinel_down_after_ms <sentinel_host> <master_name>
-# Prints the down-after-milliseconds the sentinel has for the master, and
-# nothing when it cannot be asked or does not monitor it.
-query_sentinel_down_after_ms() {
+# usage: query_sentinel_master_settings <sentinel_host> <master_name>
+# Prints `<field> <value>` for each of sentinel_setting_fields the sentinel has
+# for the master, and nothing when it cannot be asked or does not monitor it.
+query_sentinel_master_settings() {
   local sentinel_host=$1
   local master_name=$2
   local sentinel_port=${SENTINEL_SERVICE_PORT:-26379}
-  local output="" value xtrace_was_on=false
+  local output="" field value xtrace_was_on=false
   # The password is an argument, so it is not traced. The caller may already
-  # have tracing off (register_to_sentinel does), so it is restored, not forced on.
+  # have tracing off, so it is restored, not forced on.
   case $- in *x*) xtrace_was_on=true ;; esac
   set +x
   # REDIS_CLI_TLS_CMD holds several flags, so it is split on purpose.
@@ -443,29 +504,42 @@ query_sentinel_down_after_ms() {
     output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" --no-auth-warning SENTINEL master "$master_name" 2>/dev/null) || output=""
   fi
   if [ "$xtrace_was_on" = true ]; then set -x; fi
-  value=$(echo "${output//$'\r'/}" | sed -n '/^down-after-milliseconds$/{n;p;q;}')
-  if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ]; then
-    echo "$value"
-  fi
-}
-
-# The down-after-milliseconds of the first established sentinel that has one.
-# A deployment keeps the value it was created with, even after the chart's
-# default changes, so a rebuilt sentinel must not get a different one.
-down_after_ms_from_peers() {
-  local rebuilt_sentinel_pod_fqdn=$1
-  local peer value
-  for peer in "${sentinel_pod_fqdn_list[@]}"; do
-    if equals "$peer" "$rebuilt_sentinel_pod_fqdn"; then
-      continue
-    fi
-    value=$(query_sentinel_down_after_ms "$peer" "$master_name")
-    if ! is_empty "$value"; then
-      echo "$value"
-      return 0
+  output=${output//$'\r'/}
+  for field in "${sentinel_setting_fields[@]}"; do
+    value=$(echo "$output" | sed -n "/^${field}\$/{n;p;q;}")
+    if is_valid_sentinel_setting "$value"; then
+      echo "$field $value"
     fi
   done
-  return 1
+}
+
+# usage: load_established_sentinel_settings
+# Only when KEEP_ESTABLISHED_SENTINEL_SETTINGS is true, that is when the ops
+# registers a database that already runs: sets the established_* settings
+# from the first sentinel that monitors the master, so that re-registering
+# keeps the settings the database has, which may differ from the env (set at
+# creation) and the defaults (which change between addon versions). The rebuilt
+# sentinel (REBUILD_SENTINEL_POD_NAME) is never asked: it has lost its settings.
+load_established_sentinel_settings() {
+  local sentinel_pod_fqdn settings field value
+  if [ "$KEEP_ESTABLISHED_SENTINEL_SETTINGS" != "true" ]; then
+    return 0
+  fi
+  for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
+    if ! is_empty "$REBUILD_SENTINEL_POD_NAME" && [[ "$sentinel_pod_fqdn" == "$REBUILD_SENTINEL_POD_NAME."* ]]; then
+      continue
+    fi
+    settings=$(query_sentinel_master_settings "$sentinel_pod_fqdn" "$master_name")
+    if is_empty "$settings"; then
+      continue
+    fi
+    while read -r field value; do
+      printf -v "established_${field//-/_}" '%s' "$value"
+    done <<< "$settings"
+    echo "keeping the settings $sentinel_pod_fqdn has for $master_name: $(echo "$settings" | paste -sd, -)"
+    return 0
+  done
+  echo "no established sentinel reported settings for $master_name, using the configured ones."
 }
 
 # The master as the established sentinels see it now. After a failover this is no
@@ -518,11 +592,6 @@ register_to_rebuilt_sentinel() {
       local master_host="${master_addr% *}"
       local master_port="${master_addr#* }"
       echo "register to rebuilt sentinel:$rebuilt_sentinel_pod_fqdn with the master its peers monitor: redis_primary_host=$master_host, redis_primary_port=$master_port"
-      local peer_down_after_ms
-      if peer_down_after_ms=$(down_after_ms_from_peers "$rebuilt_sentinel_pod_fqdn"); then
-        sentinel_down_after_ms="$peer_down_after_ms"
-        echo "using the down-after-milliseconds its peers have: $sentinel_down_after_ms"
-      fi
       register_to_sentinel "$rebuilt_sentinel_pod_fqdn" "$master_name" "$master_host" "$master_port"
       return $?
       ;;

@@ -246,6 +246,15 @@ spec:
               fi
               fdb_log "$target monitors $got, like $peer"
 
+              # It has the settings its peers have, not the ones the database was
+              # created with: the failover above set failover-timeout to 20 s at
+              # runtime, where the default is 60 s.
+              for field in quorum down-after-milliseconds failover-timeout parallel-syncs; do
+                want="$(fdb_sentinel_setting "$NAMESPACE" "$peer" fdb-rsent-falkordb "$field")"
+                fdb_assert_sentinel_setting "$NAMESPACE" "$target" fdb-rsent-falkordb "$field" "$want"
+              done
+              fdb_assert_sentinel_setting "$NAMESPACE" "$target" fdb-rsent-falkordb failover-timeout 20000
+
               # The account came back, and with its password rather than as an
               # empty shell.
               fdb_assert_sentinel_user "$NAMESPACE" "$target" e2e-sent sent-pass

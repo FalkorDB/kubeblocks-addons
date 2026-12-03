@@ -496,6 +496,21 @@ master_host:redis-master"
         The output should eq "30000"
       End
 
+      It "watches a failover for sentinel's default failover-timeout, 60 s, and 15 s more"
+        When run "$BASH" -c 'unset SENTINEL_FAILOVER_TIMEOUT; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds $switchover_lock_wait_seconds"'
+        The output should eq "75 600"
+      End
+
+      It "watches a failover for SENTINEL_FAILOVER_TIMEOUT and 15 s more, and waits longer for the lock"
+        When run "$BASH" -c 'export SENTINEL_FAILOVER_TIMEOUT=180000; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds $switchover_lock_wait_seconds"'
+        The output should eq "195 720"
+      End
+
+      It "ignores a SENTINEL_FAILOVER_TIMEOUT that is not a positive integer"
+        When run "$BASH" -c 'export SENTINEL_FAILOVER_TIMEOUT=-1; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds"'
+        The output should eq "75"
+      End
+
       It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS above 2^31-1"
         When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483648; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
         The output should eq "30000"

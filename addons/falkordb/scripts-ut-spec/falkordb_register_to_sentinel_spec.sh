@@ -130,8 +130,8 @@ Describe 'register_to_sentinel.sh'
       echo "mocked register_to_sentinel $@"
     }
 
-    # peers report no down-after-milliseconds unless a test says otherwise
-    query_sentinel_down_after_ms() { :; }
+    # no sentinel reports settings unless a test says otherwise
+    query_sentinel_master_settings() { :; }
 
     # sent-0 was failed over away from the min-lex pod: its peers monitor fdb-falkordb-1.
     query_sentinel_master_addr() {
@@ -150,7 +150,7 @@ Describe 'register_to_sentinel.sh'
       unset REDIS_ADVERTISED_PORT REDIS_LB_ADVERTISED_PORT REDIS_HOST_NETWORK_PORT CUSTOM_SENTINEL_MASTER_NAME CURRENT_POD_NAME
     }
     Before 'rebuild_setup'
-    After 'unset REBUILD_SENTINEL_POD_NAME CUSTOM_SENTINEL_MASTER_NAME CURRENT_POD_NAME; sentinel_down_after_ms=""'
+    After 'unset REBUILD_SENTINEL_POD_NAME CUSTOM_SENTINEL_MASTER_NAME CURRENT_POD_NAME KEEP_ESTABLISHED_SENTINEL_SETTINGS'
 
     It 'registers only the rebuilt sentinel, with the master its peers monitor'
       When call register_to_sentinel_wrapper
@@ -251,40 +251,36 @@ Describe 'register_to_sentinel.sh'
       The stdout should not include "mocked register_to_sentinel"
     End
 
-    # A database keeps the down-after-milliseconds it was created with, even
-    # after the chart default changes, so the rebuilt sentinel copies it.
-    It 'registers the rebuilt sentinel with the down-after-milliseconds its peers have'
-      query_sentinel_down_after_ms() {
+    # The ops sets KEEP_ESTABLISHED_SENTINEL_SETTINGS: a database created with
+    # 5000 keeps it when one of its sentinels is rebuilt.
+    It 'registers the rebuilt sentinel with the settings its peers have'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
+      query_sentinel_master_settings() {
         case "$1" in
-          fdb-falkordb-sent-0.*) echo "5000" ;;
+          fdb-falkordb-sent-0.*) printf '%s\n' "quorum 2" "down-after-milliseconds 5000" "failover-timeout 60000" "parallel-syncs 1" ;;
         esac
       }
-      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
-      When call register_to_sentinel_wrapper
+      registered_down_after() { register_to_sentinel_wrapper && resolve_sentinel_setting down-after-milliseconds; }
+      When call registered_down_after
       The status should be success
-      The stdout should include "using the down-after-milliseconds its peers have: 5000"
-      The variable sentinel_down_after_ms should eq "5000"
+      The stdout should include "keeping the settings fdb-falkordb-sent-0.fdb-falkordb-sent-headless.test.svc has for fdb-falkordb"
+      The stdout should end with "5000"
     End
 
-    It 'never takes the down-after-milliseconds from the rebuilt sentinel itself'
-      query_sentinel_down_after_ms() {
+    It 'never takes the settings from the rebuilt sentinel itself'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      query_sentinel_master_settings() {
         case "$1" in
-          fdb-falkordb-sent-2.*) echo "1234" ;;
-          fdb-falkordb-sent-1.*) echo "5000" ;;
+          fdb-falkordb-sent-2.*) echo "down-after-milliseconds 1234" ;;
+          fdb-falkordb-sent-1.*) echo "down-after-milliseconds 5000" ;;
         esac
       }
       SENTINEL_POD_FQDN_LIST="fdb-falkordb-sent-2.fdb-falkordb-sent-headless.test.svc,fdb-falkordb-sent-0.fdb-falkordb-sent-headless.test.svc,fdb-falkordb-sent-1.fdb-falkordb-sent-headless.test.svc"
-      When call register_to_sentinel_wrapper
+      registered_down_after() { register_to_sentinel_wrapper >/dev/null && resolve_sentinel_setting down-after-milliseconds; }
+      When call registered_down_after
       The status should be success
-      The stdout should include "using the down-after-milliseconds its peers have: 5000"
-      The variable sentinel_down_after_ms should eq "5000"
-    End
-
-    It 'keeps the configured down-after-milliseconds when no peer reports one'
-      When call register_to_sentinel_wrapper
-      The status should be success
-      The stdout should not include "its peers have"
-      The variable sentinel_down_after_ms should eq ""
+      The output should eq "5000"
     End
 
     It 'fails when the rebuilt sentinel is not in SENTINEL_POD_FQDN_LIST'
@@ -349,63 +345,116 @@ Describe 'register_to_sentinel.sh'
     End
   End
 
-  Describe 'query_sentinel_down_after_ms()'
+  Describe 'query_sentinel_master_settings()'
     After 'unset SENTINEL_PASSWORD; rm -f ./redis-cli-args.log'
 
-    It 'prints the down-after-milliseconds from the SENTINEL master reply'
+    It 'prints the settings from the SENTINEL master reply'
       SENTINEL_PASSWORD="s3cret"
-      redis-cli() { echo "$*" > ./redis-cli-args.log; printf '%s\r\n' name fdb-falkordb flags master down-after-milliseconds 5000 num-slaves 1; }
-      When call query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb"
+      redis-cli() {
+        echo "$*" > ./redis-cli-args.log
+        printf '%s\r\n' name fdb-falkordb flags master down-after-milliseconds 5000 num-slaves 1 quorum 2 failover-timeout 60000 parallel-syncs 1
+      }
+      When call query_sentinel_master_settings "fdb-falkordb-sent-0" "fdb-falkordb"
       The status should be success
-      The output should eq "5000"
+      The line 1 of output should eq "quorum 2"
+      The line 2 of output should eq "down-after-milliseconds 5000"
+      The line 3 of output should eq "failover-timeout 60000"
+      The line 4 of output should eq "parallel-syncs 1"
       The contents of file "./redis-cli-args.log" should include "-a s3cret"
       The contents of file "./redis-cli-args.log" should include "SENTINEL master fdb-falkordb"
     End
 
     It 'prints nothing when the sentinel does not monitor the master'
       redis-cli() { echo "ERR No such master with that name"; }
-      When call query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb"
+      When call query_sentinel_master_settings "fdb-falkordb-sent-0" "fdb-falkordb"
       The status should be success
       The output should eq ""
     End
 
     It 'prints nothing when the sentinel cannot be reached'
       redis-cli() { echo "Could not connect" >&2; return 1; }
-      When call query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb"
+      When call query_sentinel_master_settings "fdb-falkordb-sent-0" "fdb-falkordb"
       The status should be success
       The output should eq ""
     End
 
-    # register_to_sentinel calls it with tracing off, before it sends auth-pass
+    # The password is an argument: a caller with tracing off must keep it off.
     It 'leaves tracing off when the caller turned it off'
       redis-cli() { printf '%s\n' down-after-milliseconds 5000; }
-      traced_after() { set +x; query_sentinel_down_after_ms "fdb-falkordb-sent-0" "fdb-falkordb" >/dev/null; case $- in *x*) echo on ;; *) echo off ;; esac; }
+      traced_after() { set +x; query_sentinel_master_settings "fdb-falkordb-sent-0" "fdb-falkordb" >/dev/null; case $- in *x*) echo on ;; *) echo off ;; esac; }
       When call traced_after
       The output should eq "off"
     End
   End
 
-  Describe 'resolve_sentinel_down_after_ms()'
-    After 'unset SENTINEL_DOWN_AFTER_MILLISECONDS; sentinel_down_after_ms=""'
+  Describe 'load_established_sentinel_settings()'
+    load_setup() {
+      sentinel_pod_fqdn_list=(sent-0.h sent-1.h sent-2.h)
+      master_name=fdb-falkordb
+      unset REBUILD_SENTINEL_POD_NAME
+    }
+    Before 'load_setup'
+    After 'unset KEEP_ESTABLISHED_SENTINEL_SETTINGS SENTINEL_DOWN_AFTER_MILLISECONDS'
 
-    It 'defaults to 30000'
-      unset SENTINEL_DOWN_AFTER_MILLISECONDS
-      When call resolve_sentinel_down_after_ms
-      The output should eq "30000"
+    # postProvision registers a new database: the configured settings apply.
+    It 'asks no sentinel unless the ops runs it'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=false
+      SENTINEL_DOWN_AFTER_MILLISECONDS=12000
+      query_sentinel_master_settings() { echo "asked $1"; echo "down-after-milliseconds 5000"; }
+      loaded() { load_established_sentinel_settings; resolve_sentinel_setting down-after-milliseconds; }
+      When call loaded
+      The output should eq "12000"
     End
 
-    It 'uses SENTINEL_DOWN_AFTER_MILLISECONDS'
-      SENTINEL_DOWN_AFTER_MILLISECONDS=45000
-      When call resolve_sentinel_down_after_ms
-      The output should eq "45000"
+    It 'keeps the settings of the first sentinel that reports them'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      SENTINEL_DOWN_AFTER_MILLISECONDS=12000
+      query_sentinel_master_settings() {
+        case "$1" in
+          sent-1.h) printf '%s\n' "quorum 3" "down-after-milliseconds 5000" ;;
+          sent-2.h) echo "down-after-milliseconds 7000" ;;
+        esac
+      }
+      loaded() { load_established_sentinel_settings >/dev/null; resolve_sentinel_setting down-after-milliseconds; resolve_sentinel_setting quorum; resolve_sentinel_setting failover-timeout; }
+      When call loaded
+      The line 1 of output should eq "5000"
+      The line 2 of output should eq "3"
+      # a setting the sentinel did not report comes from the env or the default
+      The line 3 of output should eq "60000"
     End
 
-    It 'prefers the value taken from a peer'
-      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
-      sentinel_down_after_ms=5000
-      When call resolve_sentinel_down_after_ms
-      The output should eq "5000"
+    It 'uses the configured settings when no sentinel reports any'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      query_sentinel_master_settings() { :; }
+      When call load_established_sentinel_settings
+      The output should include "no established sentinel reported settings for fdb-falkordb"
     End
+  End
+
+  Describe 'resolve_sentinel_setting()'
+    After 'unset SENTINEL_QUORUM SENTINEL_DOWN_AFTER_MILLISECONDS SENTINEL_FAILOVER_TIMEOUT SENTINEL_PARALLEL_SYNCS'
+
+    Parameters
+      quorum 2 SENTINEL_QUORUM 3
+      down-after-milliseconds 30000 SENTINEL_DOWN_AFTER_MILLISECONDS 12000
+      failover-timeout 60000 SENTINEL_FAILOVER_TIMEOUT 90000
+      parallel-syncs 1 SENTINEL_PARALLEL_SYNCS 2
+    End
+
+    It "defaults $1 to $2"
+      When call resolve_sentinel_setting "$1"
+      The output should eq "$2"
+    End
+
+    It "takes $1 from $3"
+      export "$3=$4"
+      When call resolve_sentinel_setting "$1"
+      The output should eq "$4"
+    End
+  End
+
+  Describe 'resolve_sentinel_setting() with an invalid env value'
+    After 'unset SENTINEL_DOWN_AFTER_MILLISECONDS'
 
     Parameters
       "abc"
@@ -417,17 +466,47 @@ Describe 'register_to_sentinel.sh'
       "99999999999999999999"
     End
 
-    It "ignores SENTINEL_DOWN_AFTER_MILLISECONDS=$1, not a positive integer of at most 2^31-1"
+    It "fails for SENTINEL_DOWN_AFTER_MILLISECONDS=$1"
       SENTINEL_DOWN_AFTER_MILLISECONDS="$1"
-      When call resolve_sentinel_down_after_ms
-      The output should eq "30000"
-      The stderr should include "ignoring down-after-milliseconds '$1'"
+      When call resolve_sentinel_setting down-after-milliseconds
+      The status should be failure
+      The output should eq ""
+      The stderr should include "SENTINEL_DOWN_AFTER_MILLISECONDS='$1' is not a positive integer of at most 2147483647"
     End
+  End
+
+  Describe 'resolve_sentinel_setting() limits'
+    After 'unset SENTINEL_DOWN_AFTER_MILLISECONDS'
 
     It 'accepts the largest value, 2147483647'
       SENTINEL_DOWN_AFTER_MILLISECONDS=2147483647
-      When call resolve_sentinel_down_after_ms
+      When call resolve_sentinel_setting down-after-milliseconds
       The output should eq "2147483647"
+    End
+
+    It 'fails for an unknown setting'
+      When call resolve_sentinel_setting auth-pass
+      The status should be failure
+      The stderr should include "unknown sentinel setting auth-pass"
+    End
+  End
+
+  Describe 'register_to_sentinel_wrapper() with an invalid setting'
+    After 'unset SENTINEL_FAILOVER_TIMEOUT'
+
+    # a bad value must not leave the sentinels half configured
+    It 'registers no sentinel'
+      SENTINEL_POD_FQDN_LIST="sent-0.h,sent-1.h"
+      REDIS_POD_NAME_LIST='fdb-falkordb-0'
+      REDIS_POD_FQDN_LIST="fdb-falkordb-0.fdb-falkordb-headless.test.svc"
+      REDIS_COMPONENT_NAME='fdb-falkordb'
+      SENTINEL_FAILOVER_TIMEOUT=soon
+      register_to_sentinel_for_redis() { echo "registered $1"; }
+      When call register_to_sentinel_wrapper
+      The status should be failure
+      The stdout should not include "registered"
+      The stderr should include "SENTINEL_FAILOVER_TIMEOUT='soon'"
+      The stderr should include "invalid sentinel settings, not registering fdb-falkordb"
     End
   End
 
@@ -453,17 +532,25 @@ Describe 'register_to_sentinel.sh'
       The output should eq "SENTINEL monitor redis-redis redis-redis-0.redis-redis.default.svc.cluster.local 6379 2"
     End
 
+    It 'constructs the monitor sub command with SENTINEL_QUORUM'
+      SENTINEL_QUORUM=3
+      When call construct_sentinel_sub_command "monitor" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
+      The status should be success
+      The output should eq "SENTINEL monitor redis-redis redis-redis-0.redis-redis.default.svc.cluster.local 6379 3"
+    End
+
+    It 'constructs no sub command for an invalid setting'
+      SENTINEL_PARALLEL_SYNCS=all
+      When call construct_sentinel_sub_command "parallel-syncs" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
+      The status should be failure
+      The output should eq ""
+      The stderr should include "SENTINEL_PARALLEL_SYNCS='all'"
+    End
+
     It 'constructs the sentinel down-after-milliseconds sub command correctly'
       When call construct_sentinel_sub_command "down-after-milliseconds" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
       The output should eq "SENTINEL set redis-redis down-after-milliseconds 30000"
-    End
-
-    It 'constructs the down-after-milliseconds sub command from SENTINEL_DOWN_AFTER_MILLISECONDS'
-      SENTINEL_DOWN_AFTER_MILLISECONDS=12000
-      When call construct_sentinel_sub_command "down-after-milliseconds" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
-      The status should be success
-      The output should eq "SENTINEL set redis-redis down-after-milliseconds 12000"
     End
 
     It 'constructs the sentinel failover-timeout sub command correctly'
@@ -490,31 +577,6 @@ Describe 'register_to_sentinel.sh'
       When call construct_sentinel_sub_command "auth-pass" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
       The output should eq "SENTINEL set redis-redis auth-pass $REDIS_SENTINEL_PASSWORD"
-    End
-  End
-
-  Describe 'register_to_sentinel() for a master sentinel already monitors'
-    check_connectivity() { return 0; }
-    execute_sentinel_sub_command() { echo "Command:$3"; return 0; }
-    get_master_addr_by_name() { printf 'fdb-falkordb-0.fdb-falkordb-headless.test.svc\n6379\n'; }
-    After 'unset SENTINEL_DOWN_AFTER_MILLISECONDS'
-
-    # A database created with 5000 keeps it when it is registered again.
-    It 'keeps the down-after-milliseconds that sentinel has'
-      query_sentinel_down_after_ms() { echo "5000"; }
-      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
-      When call register_to_sentinel "sent-0" "fdb-falkordb" "fdb-falkordb-0.fdb-falkordb-headless.test.svc" "6379"
-      The status should be success
-      The output should include "Command:SENTINEL set fdb-falkordb down-after-milliseconds 5000"
-      The output should not include "Command:SENTINEL monitor"
-    End
-
-    It 'sets the configured value when sentinel reports none'
-      query_sentinel_down_after_ms() { :; }
-      SENTINEL_DOWN_AFTER_MILLISECONDS=30000
-      When call register_to_sentinel "sent-0" "fdb-falkordb" "fdb-falkordb-0.fdb-falkordb-headless.test.svc" "6379"
-      The status should be success
-      The output should include "Command:SENTINEL set fdb-falkordb down-after-milliseconds 30000"
     End
   End
 
@@ -552,6 +614,20 @@ Describe 'register_to_sentinel.sh'
       The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis auth-user"
       The output should include "host:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local, port:26379 Command:SENTINEL set redis-redis auth-pass sentinel_password"
       The output should include "redis sentinel register to redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local succeeded!"
+    End
+
+    # what FalkorDB Enterprise sets in the Cluster's componentSpecs[].env
+    It 'registers the settings the Cluster sets'
+      export SENTINEL_QUORUM=3 SENTINEL_DOWN_AFTER_MILLISECONDS=20000 SENTINEL_FAILOVER_TIMEOUT=90000 SENTINEL_PARALLEL_SYNCS=2
+      check_connectivity() { return 0; }
+      execute_sentinel_sub_command() { echo "Command:$3"; return 0; }
+      get_master_addr_by_name() { echo ""; }
+      When call register_to_sentinel "sent-0" "fdb-falkordb" "fdb-falkordb-0.h" "6379"
+      The status should be success
+      The output should include "Command:SENTINEL monitor fdb-falkordb fdb-falkordb-0.h 6379 3"
+      The output should include "Command:SENTINEL set fdb-falkordb down-after-milliseconds 20000"
+      The output should include "Command:SENTINEL set fdb-falkordb failover-timeout 90000"
+      The output should include "Command:SENTINEL set fdb-falkordb parallel-syncs 2"
     End
 
 #    It 'fails when connectivity to sentinel host fails'
