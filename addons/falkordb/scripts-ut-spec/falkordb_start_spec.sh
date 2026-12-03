@@ -138,6 +138,14 @@ Describe "FalkorDB Start Bash Script Tests"
         The contents of file "$redis_acl_file" should include "user $REDIS_SENTINEL_USER on allchannels +multi +ping +exec"
         The contents of file "$redis_acl_file" should not include "+slaveof"
       End
+
+      It "keeps a password-less default user, which Sentinel then uses, from redirecting the pod"
+        unset REDIS_SENTINEL_PASSWORD REDIS_DEFAULT_PASSWORD
+        When call build_redis_default_accounts
+        The status should be success
+        The stdout should include "build default accounts succeeded!"
+        The contents of file "$redis_acl_file" should include "user default on nopass ~* &* +@all -slaveof -replicaof"
+      End
     End
 
     Context 'when default password environment variables exist'

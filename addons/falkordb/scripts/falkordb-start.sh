@@ -118,6 +118,12 @@ build_redis_default_accounts() {
     echo "user default on >$REDIS_DEFAULT_PASSWORD ~* &* +@all " >> $redis_acl_file
   else
     echo "protected-mode no" >> $redis_real_conf
+    # Without a password, a Sentinel connects as the default user, which could
+    # otherwise still point the pod elsewhere. An operator who must promote a
+    # pod by hand lifts this first with ACL SETUSER default +replicaof.
+    if ! is_empty "$REPLICATION_MODE"; then
+      echo "user default on nopass ~* &* +@all -slaveof -replicaof" >> $redis_acl_file
+    fi
   fi
   set_xtrace_when_ut_mode_false
   echo "aclfile /data/users.acl" >> $redis_real_conf
