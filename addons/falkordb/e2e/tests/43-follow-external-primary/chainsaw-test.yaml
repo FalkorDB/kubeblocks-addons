@@ -477,6 +477,7 @@ spec:
         - script:
             content: |
               . "$E2E_LIB_DIR/falkordb.sh"
+              kubectl get opsrequest -n "$NAMESPACE" fdb-fol-promote -o yaml || true
               fdb_custom_ops_logs "$NAMESPACE"
         - podLogs:
             selector: app.kubernetes.io/instance=fdb-fol

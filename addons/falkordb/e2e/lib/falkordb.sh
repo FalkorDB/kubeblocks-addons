@@ -896,11 +896,21 @@ fdb_wait_ops_phase() {
 # actions as Jobs, and the logs are the only record of what each one did.
 # Diagnostics only: it keeps going past a Job whose logs cannot be read.
 fdb_custom_ops_logs() {
-  local namespace="$1" job
+  local namespace="$1" job ops pod
   for job in $(kubectl get jobs -n "$namespace" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
     echo "=== $job ==="
     kubectl logs -n "$namespace" "job/$job" --all-containers --tail=200 2>&1 || true
+  done
+  # An action whose workload type is Pod runs in a bare Pod named after its
+  # OpsRequest, not in a Job.
+  for ops in $(kubectl get opsrequest -n "$namespace" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
+    for pod in $(kubectl get pods -n "$namespace" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -F -- "-$ops-" || true); do
+      echo "=== pod/$pod ==="
+      kubectl logs -n "$namespace" "pod/$pod" --all-containers --tail=200 2>&1 || true
+    done
   done
 }
 
