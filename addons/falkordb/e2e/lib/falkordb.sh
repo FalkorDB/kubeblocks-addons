@@ -219,6 +219,33 @@ fdb_sentinel_master_addr() {
   echo "$addr"
 }
 
+# fdb_sentinel_setting <namespace> <pod> <master> <field>
+# Prints one field of SENTINEL master <master> (quorum, down-after-milliseconds,
+# ...), and fails when the sentinel has no numeric value for it.
+fdb_sentinel_setting() {
+  local namespace="$1" pod="$2" master="$3" field="$4" reply value
+  reply="$(fdb_sentinel_cli "$namespace" "$pod" SENTINEL master "$master" 2>&1 | tr -d '\r')"
+  value="$(echo "$reply" | sed -n "/^${field}\$/{n;p;q;}")"
+  case "$value" in
+    '' | *[!0-9]*)
+      fdb_fail "$pod has no $field for $master: ${reply:-<empty reply>}"
+      return 1
+      ;;
+  esac
+  echo "$value"
+}
+
+# fdb_assert_sentinel_setting <namespace> <pod> <master> <field> <expected>
+fdb_assert_sentinel_setting() {
+  local namespace="$1" pod="$2" master="$3" field="$4" expected="$5" got
+  got="$(fdb_sentinel_setting "$namespace" "$pod" "$master" "$field")" || return 1
+  if [ "$got" != "$expected" ]; then
+    fdb_fail "$pod has $field $got for $master, expected $expected"
+    return 1
+  fi
+  fdb_log "$pod has $field $got for $master"
+}
+
 # fdb_assert_sentinel_user <namespace> <pod> <user> <password>
 # Fails unless the sentinel knows the user and accepts its password. Listing the
 # user alone would also pass for one whose password was lost.

@@ -14,6 +14,10 @@ should_skip_when_shell_type_and_version_invalid() {
 
 source ./utils.sh
 
+# The scripts read these at Include time; the examples expect the defaults, so a
+# value set in the runner's environment must not reach them.
+unset SENTINEL_QUORUM SENTINEL_DOWN_AFTER_MILLISECONDS SENTINEL_FAILOVER_TIMEOUT SENTINEL_PARALLEL_SYNCS
+
 # The unit test needs to rely on the common library functions defined in kblib.
 # Therefore, we first dynamically generate the required common library files from the kblib library chart.
 common_library_file="./common.sh"
@@ -1491,6 +1495,19 @@ Describe "FalkorDB Start Bash Script Tests"
       The lines of stdout should eq 3
     End
 
+    # SENTINEL SET takes larger values; one would wrap the deadline, and the
+    # wait would end at once while the failover runs on.
+    It "caps a down-after-milliseconds above 2^31-1 instead of not waiting"
+      sentinel_failover_wait_ms=""
+      get_sentinel_primary_flags() {
+        if [ "$(round_of "$1")" -eq 1 ]; then echo "master,failover_in_progress 9223372036854775807"; else echo "master"; fi
+      }
+      When call wait_while_sentinel_fails_over_current_pod
+      # waited a round for the failover to end, rather than exiting at once
+      The status should be success
+      The stdout should include "is failing over this pod, its primary; waiting for it before starting"
+    End
+
     It "reports the down-after-milliseconds it waited for"
       sentinel_failover_wait_ms=""
       get_sentinel_primary_flags() { echo "master,failover_in_progress 2000"; }
@@ -1499,12 +1516,38 @@ Describe "FalkorDB Start Bash Script Tests"
       The stdout should include "still failing over this pod after 2000 ms, its down-after-milliseconds"
     End
 
-    It "waits the registered 5 s until a sentinel says otherwise"
+    It "waits the registered 30 s until a sentinel says otherwise"
       sentinel_failover_wait_ms=""
       get_sentinel_primary_flags() { echo "master,failover_in_progress"; }
       When run wait_while_sentinel_fails_over_current_pod
       The status should be failure
-      The stdout should include "still failing over this pod after 5000 ms"
+      The stdout should include "still failing over this pod after 30000 ms"
+    End
+
+    It "takes the registered value from SENTINEL_DOWN_AFTER_MILLISECONDS"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=12000; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "12000"
+    End
+
+    It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS that is not a positive integer"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=0; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "30000"
+    End
+
+    # ten digits: it passes the pattern and only the bound rejects it
+    It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS of 2147483648, just above 2^31-1"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483648; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "30000"
+    End
+
+    It "accepts a SENTINEL_DOWN_AFTER_MILLISECONDS of 2147483647"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483647; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "2147483647"
+    End
+
+    It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS above 2^31-1"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=99999999999999999999; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "30000"
     End
 
     It "does not wait without sentinel"

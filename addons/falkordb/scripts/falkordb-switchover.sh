@@ -25,15 +25,28 @@ declare -A ORIGINAL_PRIORITIES
 redis_service_port=${SERVICE_PORT:-6379}
 # Writes on the old primary stay paused for no longer than sentinel's node-down
 # timeout, down-after-milliseconds: in an HA setup a longer pause is downtime.
-# It is read from sentinel, and this, the value the addon registers, is used
-# when it cannot be.
-default_down_after_ms=5000
+# It is read from sentinel, and this, the value the addon registers (the
+# SENTINEL_DOWN_AFTER_MILLISECONDS env of the Cluster, or 30000), is used when
+# it cannot be. The pause ends as soon as the old primary is demoted,
+# so this only bounds it.
+default_down_after_ms=30000
+# at most 2^31-1, the limit the registration accepts
+if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_DOWN_AFTER_MILLISECONDS" -le 2147483647 ]; then
+  default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
+fi
 write_pause_ms=""
 # when the pause ends (in ms since the epoch), while writes are paused
 fence_deadline_ms=""
 # how long a failover that has not switched by the end of the pause is still
-# watched: sentinel's failover-timeout (60 s) and a little more
-failover_watch_seconds=75
+# watched: sentinel's failover-timeout and 15 s more. The failover-timeout is
+# read from sentinel before the pause; this, the value the addon registers
+# (SENTINEL_FAILOVER_TIMEOUT, 60 s by default), is used when it cannot be.
+sentinel_failover_timeout_ms=60000
+# at most 2^31-1, the limit the registration accepts
+if [[ "${SENTINEL_FAILOVER_TIMEOUT:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_FAILOVER_TIMEOUT" -le 2147483647 ]; then
+  sentinel_failover_timeout_ms=$SENTINEL_FAILOVER_TIMEOUT
+fi
+failover_watch_seconds=$(( (sentinel_failover_timeout_ms + 999) / 1000 + 15 ))
 new_primary_host=""
 new_primary_port=""
 # bounds every redis-cli call; while writes are paused, the time left caps it
@@ -48,10 +61,19 @@ default_replica_priority=100
 # KubeBlocks can start the action again before the first run has ended; runs in
 # this container take this lock in turn, so a second run sees what the first did.
 switchover_lock_file=/tmp/falkordb-switchover.lock
-# A run takes at most about 450 s: setting the priorities with retries, the
-# paused failover and its watch, up to 300 s for the result, and the recovery.
-# A run that waits longer than this for the lock fails, and KubeBlocks retries.
-switchover_lock_wait_seconds=600
+# A run takes at most about 370 s plus the write pause (down-after-milliseconds)
+# and the failover watch (failover-timeout and 15 s): setting the priorities with
+# retries, the paused failover and its watch, up to 300 s for the result, and
+# the recovery. Waiting for the lock allows that and a 150 s margin, 625 s with
+# the default 30 s and 60 s. A run that waits longer than this fails, and
+# KubeBlocks retries. lock_switchover sizes it from the values sentinel has.
+# 370 s of the run and the 150 s margin
+switchover_lock_margin_seconds=520
+# usage: switchover_lock_wait_for <down_after_ms> <failover_timeout_ms>
+switchover_lock_wait_for() {
+  echo $(( switchover_lock_margin_seconds + ($1 + 999) / 1000 + ($2 + 999) / 1000 + 15 ))
+}
+switchover_lock_wait_seconds=$(switchover_lock_wait_for "$default_down_after_ms" "$sentinel_failover_timeout_ms")
 # pods whose replica-priority could not be read when the run restored them
 priority_unread_pods=()
 # bounds each read of a pod's replica-priority: a pod that does not answer would
@@ -359,22 +381,43 @@ get_sentinel_master_addrs() {
   done
 }
 
-# Prints the down-after-milliseconds of the first sentinel that answers, or
-# default_down_after_ms.
-get_sentinel_down_after_ms() {
+# usage: get_sentinel_master_setting <field> <default>
+# Prints the value of a SENTINEL master field (down-after-milliseconds,
+# failover-timeout) from the first sentinel that has one, or <default>. A
+# database keeps the settings it was created with, or changed with SENTINEL SET
+# since, so the live value counts, not this pod's env.
+get_sentinel_master_setting() {
+  local field="$1" default="$2"
   local master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
   local sentinel_pod_fqdn output value
   local -a sentinel_pod_fqdn_list
   IFS=',' read -ra sentinel_pod_fqdn_list <<< "${SENTINEL_POD_FQDN_LIST}"
   for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
     output=$(redis_config_get "$sentinel_pod_fqdn" "$SENTINEL_SERVICE_PORT" "$SENTINEL_PASSWORD" "SENTINEL master $master_name" 2>/dev/null) || continue
-    value=$(echo "${output//$'\r'/}" | sed -n '/^down-after-milliseconds$/{n;p;q;}')
-    if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ]; then
+    value=$(echo "${output//$'\r'/}" | sed -n "/^${field}\$/{n;p;q;}")
+    if [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+      # capped at 2^31-1: it is added to timestamps in signed arithmetic, and a
+      # larger value sentinel was given by hand would wrap the deadline
+      if [ "${#value}" -gt 10 ] || [ "$value" -gt 2147483647 ]; then
+        value=2147483647
+      fi
       echo "$value"
       return 0
     fi
   done
-  echo "$default_down_after_ms"
+  echo "$default"
+}
+
+# Prints the down-after-milliseconds of the first sentinel that answers, or
+# default_down_after_ms.
+get_sentinel_down_after_ms() {
+  get_sentinel_master_setting down-after-milliseconds "$default_down_after_ms"
+}
+
+# Prints the failover-timeout of the first sentinel that answers, or
+# sentinel_failover_timeout_ms.
+get_sentinel_failover_timeout_ms() {
+  get_sentinel_master_setting failover-timeout "$sentinel_failover_timeout_ms"
 }
 
 # Returns 0 when every replica that can be reached follows the primary and has
@@ -547,7 +590,7 @@ wait_for_sentinel_to_switch_master() {
 # soon as it does; what it acknowledged in between may be lost.
 failover_with_writes_paused() {
   local old_primary="$1"
-  local initial_addr caught_up=false switch_rc=0 failover_rc=0 pause_started_ms
+  local initial_addr caught_up=false switch_rc=0 failover_rc=0 pause_started_ms watch_seconds
   # Sentinels that disagree on the primary leave no address to tell the new one
   # from, so a stale answer could pass for the switch.
   initial_addr=$(get_sentinel_master_addrs | sort -u)
@@ -560,6 +603,9 @@ failover_with_writes_paused() {
     return 1
   fi
   write_pause_ms=$(get_sentinel_down_after_ms)
+  # read now, not when the pause has run out: a sentinel that does not answer
+  # would then hold the watch up while the old primary takes writes again
+  watch_seconds=$(( ($(get_sentinel_failover_timeout_ms) + 999) / 1000 + 15 ))
 
   # The pause counts from before it is asked for, so the deadline never falls
   # after the pause has really ended.
@@ -601,9 +647,9 @@ failover_with_writes_paused() {
     fence_deadline_ms=""
     echo "Warning: sentinel has not switched within the $write_pause_ms ms writes may stay paused; $old_primary takes writes again until it is demoted" >&2
     switch_rc=0
-    wait_for_sentinel_to_switch_master "$initial_addr" "$(( $(now_ms) + failover_watch_seconds * 1000 ))" 1 || switch_rc=$?
+    wait_for_sentinel_to_switch_master "$initial_addr" "$(( $(now_ms) + watch_seconds * 1000 ))" 1 || switch_rc=$?
     if [ $switch_rc -eq 1 ]; then
-      echo "Error: sentinel is still failing over from $initial_addr after another ${failover_watch_seconds}s" >&2
+      echo "Error: sentinel is still failing over from $initial_addr after another ${watch_seconds}s" >&2
     fi
     if [ $switch_rc -ne 0 ]; then
       return 1
@@ -785,6 +831,8 @@ lock_switchover() {
     return 0
   fi
   local lock_fd
+  # sized from the values the run holding the lock uses, which sentinel has
+  switchover_lock_wait_seconds=$(switchover_lock_wait_for "$(get_sentinel_down_after_ms)" "$(get_sentinel_failover_timeout_ms)")
   if ! exec {lock_fd}>"$switchover_lock_file"; then
     echo "Warning: could not open $switchover_lock_file, runs of the switchover action do not wait for each other" >&2
     return 0
