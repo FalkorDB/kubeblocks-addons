@@ -1318,7 +1318,8 @@ master_host:redis-master"
         holds_lock_too_long() {
           ( exec 8>"$switchover_lock_file"; flock 8; : > "$switchover_lock_file.held"; sleep 3 ) &
           until [ -f "$switchover_lock_file.held" ]; do sleep 0.05; done
-          switchover_lock_wait_seconds=1
+          # lock_switchover sizes the wait itself, from sentinel
+          switchover_lock_wait_for() { echo 1; }
           lock_switchover
         }
         no_flock() { ! command -v flock >/dev/null 2>&1; }
@@ -1326,6 +1327,16 @@ master_host:redis-master"
         When call holds_lock_too_long
         The status should be failure
         The stderr should include "still holds"
+      End
+
+      It "sizes the wait from the down-after-milliseconds and failover-timeout sentinel has"
+        get_sentinel_down_after_ms() { echo 120000; }
+        get_sentinel_failover_timeout_ms() { echo 300000; }
+        sized() { lock_switchover >/dev/null 2>&1; echo "$switchover_lock_wait_seconds"; }
+        no_flock() { ! command -v flock >/dev/null 2>&1; }
+        Skip if "flock is not installed" no_flock
+        When call sized
+        The output should eq "955"
       End
 
       It "goes on without waiting when flock is not installed"
