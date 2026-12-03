@@ -1625,7 +1625,11 @@ To give a fenced cluster a primary of its own again, run the
 `REPLICATION_SOURCE_*` variables away. If the source still runs, fence it
 first: its Sentinels know this cluster's pods as replicas of their primary,
 and turn a promoted pod back into one whenever they can log in to it. Each
-pod of a fenced source asks its Sentinels to forget the source as it starts.
+pod of a fenced source asks its Sentinels to forget the source as it starts,
+which is best effort. Wait until every source pod has restarted fenced
+(`INFO replication` shows `master_host:fenced.invalid`), then check that
+`SENTINEL MASTERS` on each of the source's Sentinels lists nothing; run
+`SENTINEL REMOVE <source component>` on any that still does.
 
 ```yaml
 apiVersion: operations.kubeblocks.io/v1alpha1
