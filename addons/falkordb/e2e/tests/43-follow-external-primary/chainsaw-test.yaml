@@ -18,7 +18,9 @@ spec:
     The source here is another cluster in the same namespace, reached through
     the Service that follows its primary, which is what the standby would use
     across clusters behind external DNS. Failing the source over checks that
-    the follower keeps up through the Service. Switching the follower to
+    the follower keeps up through the Service. A second follower in the
+    standalone topology, which has no Sentinels, checks the same without them.
+    Switching the follower to
     REPLICATION_MODE=fenced checks that it then keeps its data and still takes
     no writes, with nothing to follow.
   steps:
@@ -183,6 +185,99 @@ spec:
         - podLogs:
             selector: app.kubernetes.io/instance=fdb-fol
             tail: 100
+
+    # The standalone topology has no Sentinel component: it runs a primary on
+    # its own, or a primary with replicas and no automatic failover. A
+    # follower there has no Sentinel to make forget it, and still needs the
+    # primary role on one pod for KubeBlocks to report it Running.
+    - name: a follower without sentinels replicates the source and takes no writes
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              source_host="$(cat "$(fdb_state_dir)/source_host")"
+              cat <<EOF | kubectl apply -f -
+              apiVersion: apps.kubeblocks.io/v1
+              kind: Cluster
+              metadata:
+                name: fdb-fol-nosent
+                namespace: $NAMESPACE
+              spec:
+                terminationPolicy: WipeOut
+                clusterDef: falkordb
+                topology: standalone
+                componentSpecs:
+                  - name: falkordb
+                    disableExporter: true
+                    replicas: 2
+                    env:
+                      - name: REPLICATION_MODE
+                        value: follower
+                      - name: REPLICATION_SOURCE_HOST
+                        value: $source_host
+                      - name: REPLICATION_SOURCE_PORT
+                        value: "6379"
+                      - name: REPLICATION_SOURCE_USER
+                        value: kbreplicator
+                      - name: REPLICATION_SOURCE_PASSWORD
+                        valueFrom:
+                          secretKeyRef:
+                            name: fdb-src-falkordb-account-default
+                            key: password
+                    resources:
+                      limits:
+                        cpu: '0.5'
+                        memory: 512Mi
+                      requests:
+                        cpu: 100m
+                        memory: 512Mi
+                    volumeClaimTemplates:
+                      - name: data
+                        spec:
+                          accessModes:
+                            - ReadWriteOnce
+                          resources:
+                            requests:
+                              storage: 1Gi
+              EOF
+              kubectl wait cluster -n "$NAMESPACE" fdb-fol-nosent \
+                --for=jsonpath='{.status.phase}'=Running --timeout=10m
+
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol-nosent falkordb); do
+                fdb_assert_role "$NAMESPACE" "$pod" slave
+                master_host="$(fdb_cli "$NAMESPACE" "$pod" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                if [ "$master_host" != "$source_host" ]; then
+                  fdb_fail "$pod replicates from '$master_host', expected $source_host"
+                  exit 1
+                fi
+                fdb_retry "$pod to finish its sync" fdb_assert_replication_up "$NAMESPACE" "$pod"
+                fdb_assert_config "$NAMESPACE" "$pod" replica-priority 0
+                fdb_retry "the source's keys on $pod" \
+                  fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50
+                reply="$(fdb_cli "$NAMESPACE" "$pod" SET e2e-follow-write x | tr -d '\r')"
+                case "$reply" in
+                  READONLY*) fdb_log "$pod refused a write: $reply" ;;
+                  *) fdb_fail "$pod answered a write with '$reply', expected READONLY"; exit 1 ;;
+                esac
+              done
+
+              holder="$(fdb_primary "$NAMESPACE" fdb-fol-nosent falkordb)"
+              if [ "$holder" != fdb-fol-nosent-falkordb-0 ]; then
+                fdb_fail "the primary role is on $holder, expected the lowest ordinal"
+                exit 1
+              fi
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol-nosent
+            tail: 100
+      finally:
+        # Only this step needs it; the rest of the test leaves it out.
+        - script:
+            content: |
+              kubectl delete cluster -n "$NAMESPACE" fdb-fol-nosent --ignore-not-found --wait=true --timeout=5m
 
     - name: the follower keeps up when the source fails over
       try:

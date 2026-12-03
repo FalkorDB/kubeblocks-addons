@@ -1614,7 +1614,8 @@ before deciding what to do with it. Changing the mode or the source restarts
 the pods. Taking `REPLICATION_MODE` away, which makes the cluster pick a
 primary of its own again, isn't supported yet, nor is setting it on a cluster
 that has a primary: either needs a promote or demote step that hands the
-primary role and Sentinel's monitoring over. Sharded clusters don't support it.
+primary role and Sentinel's monitoring over. It works in the `replication`
+and `standalone` topologies; sharded clusters don't support it.
 
 With TLS, the follower checks the source's certificate against its own CA, so
 both have to share one.
