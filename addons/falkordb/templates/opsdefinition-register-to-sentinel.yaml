@@ -112,6 +112,13 @@ spec:
           valueFrom:
             envRef:
               envName: ANNOUNCE_HOSTNAME_OVERRIDE
+        ## set on a deployment that follows a primary outside it, which the
+        ## script then leaves unregistered (see falkordb-start.sh)
+        - name: REPLICATION_MODE
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REPLICATION_MODE
         - name: REDIS_CLI_TLS_CMD
           optional: true
           valueFrom:

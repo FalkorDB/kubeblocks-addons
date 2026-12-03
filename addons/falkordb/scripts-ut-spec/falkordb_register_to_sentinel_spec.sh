@@ -78,6 +78,18 @@ Describe 'register_to_sentinel.sh'
       The output should include 'redis sentinel component not found, skip register to sentinel.'
       The status should be success
     End
+
+    It 'skips, and succeeds, for a deployment that follows a primary outside it'
+      register_to_sentinel_wrapper() {
+        echo "mocked register_to_sentinel_wrapper"
+      }
+      SENTINEL_COMPONENT_NAME=redis-sentinel
+      REPLICATION_MODE=follower
+      When call register_to_sentinel_if_needed
+      The status should be success
+      The stdout should not include 'mocked register_to_sentinel_wrapper'
+      The stdout should include 'REPLICATION_MODE is follower'
+    End
   End
 
   Describe 'register_to_sentinel_wrapper()'
