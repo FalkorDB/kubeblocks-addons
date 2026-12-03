@@ -57,6 +57,15 @@ info_field() {
   printf '%s\n' "$1" | tr -d '\r' | awk -F: -v key="$2" '$1 == key { print $2; exit }'
 }
 
+# acl_lacks_replicaof <host> <user>: the account exists and is denied SLAVEOF
+# or REPLICAOF, as REPLICATION_MODE leaves it. One already granted them, by an
+# earlier run that got that far, isn't this run's to grant or take back.
+acl_lacks_replicaof() {
+  local account
+  account=$(promote_cli "$1" ACL GETUSER "$2" 2>/dev/null | tr -d '\r') || account=""
+  ! is_empty "$account" && [[ "$account" == *-slaveof* || "$account" == *-replicaof* ]]
+}
+
 # promote_cli_ok <host> <args...>: runs a command that must answer OK.
 promote_cli_ok() {
   local host="$1" reply
@@ -177,12 +186,14 @@ promote() {
   granted_pods=""
   changed_masters=""
   priority_pods=""
+  declare -gA prev_priority=()
   sentinel_granted_pods=""
   registered_sentinels=""
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
     for fqdn in "${!pod_role[@]}"; do
-      promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || { revoke_grants; return 1; }
+      acl_lacks_replicaof "$fqdn" default || continue
       granted_pods="${granted_pods:+$granted_pods }$fqdn"
+      promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || { revoke_grants; return 1; }
     done
   fi
   if ! promote_target; then
@@ -214,8 +225,8 @@ roll_back() {
       echo "Warning: couldn't take SLAVEOF back from $sentinel_user on $fqdn; run ACL SETUSER $sentinel_user -slaveof -replicaof there." >&2
   done
   for fqdn in $priority_pods; do
-    promote_cli_ok "$fqdn" CONFIG SET replica-priority 0 ||
-      echo "Warning: couldn't set replica-priority back to 0 on $fqdn; run CONFIG SET replica-priority 0 there." >&2
+    promote_cli_ok "$fqdn" CONFIG SET replica-priority "${prev_priority[$fqdn]:-0}" ||
+      echo "Warning: couldn't set replica-priority back to ${prev_priority[$fqdn]:-0} on $fqdn; run CONFIG SET replica-priority ${prev_priority[$fqdn]:-0} there." >&2
   done
   # The target comes first in the list, so it stops running as master before
   # the others are pointed back.
@@ -272,8 +283,15 @@ promote_target() {
 
   resolve_primary_addr
   for fqdn in "${!pod_role[@]}"; do
-    priority_pods="$priority_pods $fqdn"
-    promote_cli_ok "$fqdn" CONFIG SET replica-priority 100 || return 1
+    # Recorded only when this run changes it, with what it was, so a run
+    # after one that succeeded doesn't put a working cluster back to 0.
+    local priority
+    priority=$(promote_cli "$fqdn" CONFIG GET replica-priority 2>/dev/null | tr -d '\r' | sed -n 2p) || priority=""
+    if [ "$priority" != 100 ]; then
+      prev_priority[$fqdn]="${priority:-0}"
+      priority_pods="$priority_pods $fqdn"
+      promote_cli_ok "$fqdn" CONFIG SET replica-priority 100 || return 1
+    fi
     if [ "$fqdn" != "$target_fqdn" ]; then
       changed_masters="$changed_masters $fqdn"
       promote_cli_ok "$fqdn" REPLICAOF "$primary_host" "$primary_port" || return 1
@@ -291,10 +309,9 @@ promote_target() {
 # remove_component_from_sentinels).
 register_promoted_pod() {
   local fqdn sentinel master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
-  local sentinel_user="${REDIS_SENTINEL_USER:-kbreplicator-sentinel}" account
+  local sentinel_user="${REDIS_SENTINEL_USER:-kbreplicator-sentinel}"
   for fqdn in "${!pod_role[@]}"; do
-    account=$(promote_cli "$fqdn" ACL GETUSER "$sentinel_user" 2>/dev/null | tr -d '\r') || account=""
-    if ! is_empty "$account"; then
+    if acl_lacks_replicaof "$fqdn" "$sentinel_user"; then
       sentinel_granted_pods="$sentinel_granted_pods $fqdn"
       promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" +slaveof +replicaof || return 1
     fi

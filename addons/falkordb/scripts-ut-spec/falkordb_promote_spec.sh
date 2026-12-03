@@ -32,7 +32,12 @@ Describe "falkordb-promote.sh"
     echo "$3" > "$STATE/$1.offset"
     echo "down" > "$STATE/$1.link"
     echo "fenced.invalid 6379" > "$STATE/$1.master"
+    echo 0 > "$STATE/$1.priority"
+    echo "-slaveof -replicaof" > "$STATE/$1.acl-default"
+    echo "-slaveof -replicaof" > "$STATE/$1.acl-kbreplicator-sentinel"
   }
+  # granted <fqdn> <user>: the account already has SLAVEOF and REPLICAOF.
+  granted() { echo "+@all" > "$STATE/$1.acl-$2"; }
   promote_cli() {
     local host="$1"
     shift
@@ -63,7 +68,15 @@ Describe "falkordb-promote.sh"
         fi
         echo OK
         ;;
-      "ACL GETUSER"*) [ -n "${SENTINEL_ACCOUNT:-}" ] && echo flags ;;
+      "ACL GETUSER default" | "ACL GETUSER kbreplicator-sentinel")
+        if [ "$3" = default ] || [ -n "${SENTINEL_ACCOUNT:-}" ]; then
+          printf 'flags\ncommands\n%s\n' "$(cat "$STATE/$host.acl-$3")"
+        fi
+        ;;
+      "ACL SETUSER "*" +slaveof +replicaof") echo "+@all" > "$STATE/$host.acl-$3"; echo OK ;;
+      "ACL SETUSER "*" -slaveof -replicaof") echo "-slaveof -replicaof" > "$STATE/$host.acl-$3"; echo OK ;;
+      "CONFIG GET replica-priority") printf 'replica-priority\n%s\n' "$(cat "$STATE/$host.priority")" ;;
+      "CONFIG SET replica-priority "*) echo "$4" > "$STATE/$host.priority"; echo OK ;;
       *) echo OK ;;
     esac
   }
@@ -203,7 +216,6 @@ Describe "falkordb-promote.sh"
     When call promote
     The status should be success
     The stdout should include "promoted"
-    The line 4 of result of function calls should match pattern "* ACL SETUSER default +slaveof +replicaof"
     The result of function calls should include "$P0 ACL SETUSER default +slaveof +replicaof"
     The result of function calls should include "$P1 ACL SETUSER default +slaveof +replicaof"
     The result of function calls should include "$P2 ACL SETUSER default +slaveof +replicaof"
@@ -296,29 +308,42 @@ Describe "falkordb-promote.sh"
     The contents of file "$STATE/$P1.master" should eq "fenced.invalid 6379"
     The contents of file "$STATE/$P2.master" should eq "fenced.invalid 6379"
     The result of function calls should include "$P1 CONFIG SET replica-priority 0"
+    The contents of file "$STATE/$P1.priority" should eq "0"
+    The contents of file "$STATE/$P2.acl-kbreplicator-sentinel" should eq "-slaveof -replicaof"
     The result of function calls should include "$P2 ACL SETUSER kbreplicator-sentinel -slaveof -replicaof"
     The result of function calls should include "sentinel s-0.sent SENTINEL REMOVE graph-falkordb"
     The result of function calls should include "sentinel s-1.sent SENTINEL REMOVE graph-falkordb"
   End
 
   It "doesn't undo what a run that already succeeded did"
+    REDIS_DEFAULT_PASSWORD=""
     SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
-    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent,s-1.sent"
+    SENTINEL_ACCOUNT=1
     echo "$P0 6379" > "$STATE/sent-s-0.sent"
+    # The second sentinel can't be registered this time.
+    register_to_sentinel() { echo "register $*" >> "$STATE/calls"; return 1; }
     pod "$P0" master 600
     pod "$P1" slave 600
     echo "$P0 6379" > "$STATE/$P1.master"
-    promote_cli_ok() {
-      echo "$1 ${*:2}" >> "$STATE/calls"
-      [ "$2 $3" = "CONFIG SET" ] && [ "$1" = "$P1" ] && return 1
-      promote_cli "$@" > /dev/null
-    }
+    for p in "$P0" "$P1"; do
+      echo 100 > "$STATE/$p.priority"
+      granted "$p" default
+      granted "$p" kbreplicator-sentinel
+    done
     When call promote
     The status should be failure
+    The stdout should include "already runs as master"
     The stderr should include "putting back"
     The contents of file "$STATE/$P0.role" should eq "master"
     The contents of file "$STATE/$P1.master" should eq "$P0 6379"
-    The result of function calls should not include "SENTINEL REMOVE"
+    The contents of file "$STATE/$P0.priority" should eq "100"
+    The contents of file "$STATE/$P1.priority" should eq "100"
+    The contents of file "$STATE/$P1.acl-default" should eq "+@all"
+    The contents of file "$STATE/$P1.acl-kbreplicator-sentinel" should eq "+@all"
+    The result of function calls should not include "replica-priority 0"
+    The result of function calls should not include "-slaveof"
+    The result of function calls should not include "sentinel s-0.sent SENTINEL REMOVE"
   End
 
   It "fails, rather than leave it out, when a pod answers with an error"
