@@ -430,7 +430,7 @@ register_to_sentinel_wrapper() {
     master_name="$CUSTOM_SENTINEL_MASTER_NAME"
   fi
   sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
-  load_established_sentinel_settings
+  load_established_sentinel_settings || return 1
   if ! validate_sentinel_settings; then
     echo "Error: invalid sentinel settings, not registering $master_name." >&2
     return 1
@@ -486,12 +486,14 @@ query_sentinel_master_addr() {
 
 # usage: query_sentinel_master_settings <sentinel_host> <master_name>
 # Prints `<field> <value>` for each of sentinel_setting_fields the sentinel has
-# for the master, and nothing when it cannot be asked or does not monitor it.
+# for the master, and nothing when it does not monitor it. Fails, with the
+# reason on stderr, when the sentinel cannot be asked: redis-cli exits 0 for an
+# error reply such as NOAUTH, so the reply is checked as well.
 query_sentinel_master_settings() {
   local sentinel_host=$1
   local master_name=$2
   local sentinel_port=${SENTINEL_SERVICE_PORT:-26379}
-  local output="" field value xtrace_was_on=false
+  local output="" status=0 field value xtrace_was_on=false
   # The password is an argument, so it is not traced. The caller may already
   # have tracing off, so it is restored, not forced on.
   case $- in *x*) xtrace_was_on=true ;; esac
@@ -499,12 +501,23 @@ query_sentinel_master_settings() {
   # REDIS_CLI_TLS_CMD holds several flags, so it is split on purpose.
   # shellcheck disable=SC2086
   if is_empty "$SENTINEL_PASSWORD"; then
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" SENTINEL master "$master_name" 2>/dev/null) || output=""
+    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" SENTINEL master "$master_name" 2>&1) || status=$?
   else
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" --no-auth-warning SENTINEL master "$master_name" 2>/dev/null) || output=""
+    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" --no-auth-warning SENTINEL master "$master_name" 2>&1) || status=$?
   fi
   if [ "$xtrace_was_on" = true ]; then set -x; fi
   output=${output//$'\r'/}
+  if [ $status -ne 0 ]; then
+    echo "sentinel $sentinel_host cannot be reached: $output" >&2
+    return 1
+  fi
+  if [[ "$output" == *"No such master"* ]]; then
+    return 0
+  fi
+  if [[ "$output" != *$'\n'* ]]; then
+    echo "sentinel $sentinel_host answered with an error: $output" >&2
+    return 1
+  fi
   for field in "${sentinel_setting_fields[@]}"; do
     value=$(echo "$output" | sed -n "/^${field}\$/{n;p;q;}")
     if is_valid_sentinel_setting "$value"; then
@@ -520,8 +533,11 @@ query_sentinel_master_settings() {
 # keeps the settings the database has, which may differ from the env (set at
 # creation) and the defaults (which change between addon versions). The rebuilt
 # sentinel (REBUILD_SENTINEL_POD_NAME) is never asked: it has lost its settings.
+# Fails when no sentinel reported settings and some could not be asked: they may
+# well have them, and registering the configured ones instead would overwrite
+# the settings the database runs with.
 load_established_sentinel_settings() {
-  local sentinel_pod_fqdn settings field value
+  local sentinel_pod_fqdn settings field value unanswered=0
   if [ "$KEEP_ESTABLISHED_SENTINEL_SETTINGS" != "true" ]; then
     return 0
   fi
@@ -529,7 +545,10 @@ load_established_sentinel_settings() {
     if ! is_empty "$REBUILD_SENTINEL_POD_NAME" && [[ "$sentinel_pod_fqdn" == "$REBUILD_SENTINEL_POD_NAME."* ]]; then
       continue
     fi
-    settings=$(query_sentinel_master_settings "$sentinel_pod_fqdn" "$master_name")
+    if ! settings=$(query_sentinel_master_settings "$sentinel_pod_fqdn" "$master_name"); then
+      unanswered=$((unanswered + 1))
+      continue
+    fi
     if is_empty "$settings"; then
       continue
     fi
@@ -539,6 +558,10 @@ load_established_sentinel_settings() {
     echo "keeping the settings $sentinel_pod_fqdn has for $master_name: $(echo "$settings" | paste -sd, -)"
     return 0
   done
+  if [ "$unanswered" -gt 0 ]; then
+    echo "Error: no reachable sentinel reported settings for $master_name and $unanswered could not be asked; not registering, so that the settings it runs with are not overwritten. Retry once the sentinels are reachable." >&2
+    return 1
+  fi
   echo "no established sentinel reported settings for $master_name, using the configured ones."
 }
 

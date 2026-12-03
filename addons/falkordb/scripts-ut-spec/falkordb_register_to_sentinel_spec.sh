@@ -371,11 +371,21 @@ Describe 'register_to_sentinel.sh'
       The output should eq ""
     End
 
-    It 'prints nothing when the sentinel cannot be reached'
+    It 'fails when the sentinel cannot be reached'
       redis-cli() { echo "Could not connect" >&2; return 1; }
       When call query_sentinel_master_settings "fdb-falkordb-sent-0" "fdb-falkordb"
-      The status should be success
+      The status should be failure
       The output should eq ""
+      The stderr should include "sentinel fdb-falkordb-sent-0 cannot be reached: Could not connect"
+    End
+
+    # redis-cli exits 0 for an error reply, it has to be told apart by its text.
+    It 'fails for an error reply'
+      redis-cli() { echo "NOAUTH Authentication required."; }
+      When call query_sentinel_master_settings "fdb-falkordb-sent-0" "fdb-falkordb"
+      The status should be failure
+      The output should eq ""
+      The stderr should include "answered with an error: NOAUTH Authentication required."
     End
 
     # The password is an argument: a caller with tracing off must keep it off.
@@ -423,11 +433,54 @@ Describe 'register_to_sentinel.sh'
       The line 3 of output should eq "60000"
     End
 
-    It 'uses the configured settings when no sentinel reports any'
+    It 'uses the configured settings when every sentinel answers that it monitors nothing'
       KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
       query_sentinel_master_settings() { :; }
       When call load_established_sentinel_settings
+      The status should be success
       The output should include "no established sentinel reported settings for fdb-falkordb"
+    End
+
+    # A sentinel that cannot be asked may have them: the configured settings
+    # must not overwrite the ones the database runs with.
+    It 'fails when none reports settings and some cannot be asked'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      query_sentinel_master_settings() {
+        case "$1" in
+          sent-0.h) echo "sentinel $1 cannot be reached" >&2; return 1 ;;
+        esac
+      }
+      When call load_established_sentinel_settings
+      The status should be failure
+      The stderr should include "no reachable sentinel reported settings for fdb-falkordb and 1 could not be asked"
+    End
+
+    It 'keeps the settings a sentinel reports even when another cannot be asked'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      query_sentinel_master_settings() {
+        case "$1" in
+          sent-0.h) echo "sentinel $1 cannot be reached" >&2; return 1 ;;
+          sent-1.h) echo "down-after-milliseconds 5000" ;;
+        esac
+      }
+      loaded() { load_established_sentinel_settings >/dev/null 2>&1 && resolve_sentinel_setting down-after-milliseconds; }
+      When call loaded
+      The status should be success
+      The output should eq "5000"
+    End
+
+    It 'makes the registration fail without touching a sentinel'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      SENTINEL_POD_FQDN_LIST="sent-0.h,sent-1.h"
+      REDIS_POD_NAME_LIST='fdb-falkordb-0'
+      REDIS_POD_FQDN_LIST="fdb-falkordb-0.fdb-falkordb-headless.test.svc"
+      REDIS_COMPONENT_NAME='fdb-falkordb'
+      query_sentinel_master_settings() { echo "sentinel $1 cannot be reached" >&2; return 1; }
+      register_to_sentinel_for_redis() { echo "registered $1"; }
+      When call register_to_sentinel_wrapper
+      The status should be failure
+      The stdout should not include "registered"
+      The stderr should include "could not be asked"
     End
   End
 
