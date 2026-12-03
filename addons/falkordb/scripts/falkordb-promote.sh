@@ -194,7 +194,9 @@ catch_up() {
   changed_masters="$changed_masters $target_fqdn"
   deadline=$(( $(date +%s) + PROMOTE_CATCH_UP_TIMEOUT ))
   while :; do
-    info=$(promote_cli "$target_fqdn" INFO replication) || info=""
+    # Polled for minutes: a trace of every call would only be noise. The
+    # reply, redis-cli's errors included, is on stdout.
+    info=$(promote_cli "$target_fqdn" INFO replication 2>/dev/null) || info=""
     link=$(info_field "$info" master_link_status)
     offset=$(info_field "$info" master_repl_offset)
     if [ "$link" = "up" ] && [ -n "$offset" ] && [ "$offset" -ge "$ahead_offset" ]; then
