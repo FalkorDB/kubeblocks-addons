@@ -156,9 +156,10 @@ Describe "FalkorDB Sync ACL Script Tests"
         acl_list=$(printf "user kbreplicator-sentinel on #abc allchannels +multi +slaveof +ping\nuser appuser on >secret ~app:* +@read")
         When call apply_acl_rules "$acl_list" "falkordb-new.svc" "redis-cli -p 6379"
         The status should be success
-        The stderr should include "ACL SETUSER kbreplicator-sentinel on #abc allchannels +multi +slaveof +ping -slaveof"
+        The stderr should include "ACL SETUSER kbreplicator-sentinel on #abc allchannels +multi +slaveof +ping -slaveof -replicaof"
         The stderr should include "ACL SETUSER appuser on >secret ~app:* +@read"
         The stderr should not include "+@read -slaveof"
+        The stderr should not include "+@read -replicaof"
       End
     End
 

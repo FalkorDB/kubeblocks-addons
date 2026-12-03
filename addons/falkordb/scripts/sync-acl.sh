@@ -70,9 +70,10 @@ apply_acl_rules() {
     rule_part="${user_rule#user $username }"
     # ACL SETUSER adds to what the account has, so a peer that still lets
     # Sentinel run SLAVEOF (mid change of REPLICATION_MODE) would give it back
-    # here. With the mode set, Sentinel keeps none (see falkordb-start.sh).
+    # here. With the mode set, Sentinel keeps neither spelling (see
+    # falkordb-start.sh).
     if [[ -n "${REPLICATION_MODE:-}" && "$username" == "${REDIS_SENTINEL_USER:-kbreplicator-sentinel}" ]]; then
-      rule_part="$rule_part -slaveof"
+      rule_part="$rule_part -slaveof -replicaof"
     fi
     if ! $redis_cmd -h "$target_fqdn" ACL SETUSER "$username" $rule_part >&2; then
       return 1

@@ -1627,7 +1627,8 @@ point the other pods at it with `REPLICAOF`. Sentinel doesn't monitor it until
 it is registered again, so nothing fails it over meanwhile.
 On a cluster without a password, Sentinel connects as the default user, so in
 either mode that user can't run `REPLICAOF` or `SLAVEOF` either: run
-`ACL SETUSER default +replicaof +slaveof` on a pod before promoting it.
+`ACL SETUSER default +replicaof +slaveof` on every pod first, the one you
+promote and each one you point at it.
 
 With TLS, the follower checks the source's certificate against its own CA, so
 both have to share one.
