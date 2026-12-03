@@ -231,10 +231,12 @@ went.
 The settings are applied when the cluster is created. A Sentinel that joins
 later, or one rebuilt with the `falkordb-register-to-sentinel` OpsDefinition,
 copies them from the Sentinels already running, so a change made later with
-`SENTINEL SET` on every Sentinel is kept. The start and switchover scripts
-read `down-after-milliseconds` and `failover-timeout` from the Sentinels and
-use the env only when none answers; the switchover watches a failover for the
-`failover-timeout` and 15 s more.
+`SENTINEL SET` on every Sentinel is kept. The start script reads
+`down-after-milliseconds` from the Sentinels, and the switchover reads both
+`down-after-milliseconds` and `failover-timeout`; each uses the env only when no
+Sentinel answers. The switchover pauses writes for at most the
+`down-after-milliseconds` and watches a failover for the `failover-timeout` and
+15 s more.
 
 #### Move a replication cluster to another addon version
 

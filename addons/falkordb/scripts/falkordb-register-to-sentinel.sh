@@ -160,8 +160,8 @@ parse_redis_primary_announce_addr() {
 # the sentinel fields this script sets for the master it registers
 sentinel_setting_fields=(quorum down-after-milliseconds failover-timeout parallel-syncs)
 
-# A positive integer of at most 2147483647 (2^31-1): the start and switchover
-# scripts add the times to millisecond timestamps in signed arithmetic.
+# A positive integer of at most 2147483647 (2^31-1), the same limit the start and
+# switchover scripts apply to the env.
 is_valid_sentinel_setting() {
   [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$1" -le 2147483647 ]
 }

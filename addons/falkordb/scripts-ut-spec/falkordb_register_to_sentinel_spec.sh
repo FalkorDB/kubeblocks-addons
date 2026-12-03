@@ -9,6 +9,10 @@ fi
 
 source ./utils.sh
 
+# The scripts read these at Include time; the examples expect the defaults, so a
+# value set in the runner's environment must not reach them.
+unset SENTINEL_QUORUM SENTINEL_DOWN_AFTER_MILLISECONDS SENTINEL_FAILOVER_TIMEOUT SENTINEL_PARALLEL_SYNCS
+
 # The unit test needs to rely on the common library functions defined in kblib.
 # Therefore, we first dynamically generate the required common library files from the kblib library chart.
 common_library_file="./common.sh"
@@ -534,7 +538,7 @@ Describe 'register_to_sentinel.sh'
       The stderr should include "SENTINEL_DOWN_AFTER_MILLISECONDS='soon'"
     End
 
-    It 'makes the registration fail without touching a sentinel'
+    It 'fails when the sentinels cannot be asked'
       KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
       SENTINEL_POD_FQDN_LIST="sent-0.h,sent-1.h"
       REDIS_POD_NAME_LIST='fdb-falkordb-0'

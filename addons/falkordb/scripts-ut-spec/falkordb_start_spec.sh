@@ -14,6 +14,10 @@ should_skip_when_shell_type_and_version_invalid() {
 
 source ./utils.sh
 
+# The scripts read these at Include time; the examples expect the defaults, so a
+# value set in the runner's environment must not reach them.
+unset SENTINEL_QUORUM SENTINEL_DOWN_AFTER_MILLISECONDS SENTINEL_FAILOVER_TIMEOUT SENTINEL_PARALLEL_SYNCS
+
 # The unit test needs to rely on the common library functions defined in kblib.
 # Therefore, we first dynamically generate the required common library files from the kblib library chart.
 common_library_file="./common.sh"
@@ -1528,6 +1532,17 @@ Describe "FalkorDB Start Bash Script Tests"
     It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS that is not a positive integer"
       When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=0; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
       The output should eq "30000"
+    End
+
+    # ten digits: it passes the pattern and only the bound rejects it
+    It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS of 2147483648, just above 2^31-1"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483648; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "30000"
+    End
+
+    It "accepts a SENTINEL_DOWN_AFTER_MILLISECONDS of 2147483647"
+      When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483647; __SOURCED__=1; source ../scripts/falkordb-start.sh; echo "$default_down_after_ms"'
+      The output should eq "2147483647"
     End
 
     It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS above 2^31-1"

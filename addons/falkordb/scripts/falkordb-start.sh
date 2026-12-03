@@ -37,7 +37,7 @@ retry_delay_second=2
 # Cluster, or 30000), is used until one comes. Setting
 # sentinel_failover_wait_ms overrides it.
 default_down_after_ms=30000
-# at most 2^31-1: it is added to timestamps in signed arithmetic
+# at most 2^31-1, the limit the registration accepts
 if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_DOWN_AFTER_MILLISECONDS" -le 2147483647 ]; then
   default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
 fi

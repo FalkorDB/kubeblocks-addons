@@ -30,7 +30,7 @@ redis_service_port=${SERVICE_PORT:-6379}
 # it cannot be. The pause ends as soon as the old primary is demoted,
 # so this only bounds it.
 default_down_after_ms=30000
-# at most 2^31-1: it is added to timestamps in signed arithmetic
+# at most 2^31-1, the limit the registration accepts
 if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_DOWN_AFTER_MILLISECONDS" -le 2147483647 ]; then
   default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
 fi
@@ -39,10 +39,10 @@ write_pause_ms=""
 fence_deadline_ms=""
 # how long a failover that has not switched by the end of the pause is still
 # watched: sentinel's failover-timeout and 15 s more. The failover-timeout is
-# read from sentinel when the watch starts; this, the value the addon registers
-# (SENTINEL_FAILOVER_TIMEOUT, 60 s by default), is used when it cannot be, and
-# sizes the lock wait below.
+# read from sentinel before the pause; this, the value the addon registers
+# (SENTINEL_FAILOVER_TIMEOUT, 60 s by default), is used when it cannot be.
 sentinel_failover_timeout_ms=60000
+# at most 2^31-1, the limit the registration accepts
 if [[ "${SENTINEL_FAILOVER_TIMEOUT:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_FAILOVER_TIMEOUT" -le 2147483647 ]; then
   sentinel_failover_timeout_ms=$SENTINEL_FAILOVER_TIMEOUT
 fi
@@ -61,11 +61,19 @@ default_replica_priority=100
 # KubeBlocks can start the action again before the first run has ended; runs in
 # this container take this lock in turn, so a second run sees what the first did.
 switchover_lock_file=/tmp/falkordb-switchover.lock
-# A run takes at most about 375 s plus the failover watch (75 s by default):
-# setting the priorities with retries, the paused failover and its watch, up to
-# 300 s for the result, and the recovery. A run that waits longer than this for
-# the lock fails, and KubeBlocks retries.
-switchover_lock_wait_seconds=$(( 525 + failover_watch_seconds ))
+# A run takes at most about 370 s plus the write pause (down-after-milliseconds)
+# and the failover watch (failover-timeout and 15 s): setting the priorities with
+# retries, the paused failover and its watch, up to 300 s for the result, and
+# the recovery. Waiting for the lock allows that and a 150 s margin, 625 s with
+# the default 30 s and 60 s. A run that waits longer than this fails, and
+# KubeBlocks retries. lock_switchover sizes it from the values sentinel has.
+# 370 s of the run and the 150 s margin
+switchover_lock_margin_seconds=520
+# usage: switchover_lock_wait_for <down_after_ms> <failover_timeout_ms>
+switchover_lock_wait_for() {
+  echo $(( switchover_lock_margin_seconds + ($1 + 999) / 1000 + ($2 + 999) / 1000 + 15 ))
+}
+switchover_lock_wait_seconds=$(switchover_lock_wait_for "$default_down_after_ms" "$sentinel_failover_timeout_ms")
 # pods whose replica-priority could not be read when the run restored them
 priority_unread_pods=()
 # bounds each read of a pod's replica-priority: a pod that does not answer would
@@ -823,6 +831,8 @@ lock_switchover() {
     return 0
   fi
   local lock_fd
+  # sized from the values the run holding the lock uses, which sentinel has
+  switchover_lock_wait_seconds=$(switchover_lock_wait_for "$(get_sentinel_down_after_ms)" "$(get_sentinel_failover_timeout_ms)")
   if ! exec {lock_fd}>"$switchover_lock_file"; then
     echo "Warning: could not open $switchover_lock_file, runs of the switchover action do not wait for each other" >&2
     return 0

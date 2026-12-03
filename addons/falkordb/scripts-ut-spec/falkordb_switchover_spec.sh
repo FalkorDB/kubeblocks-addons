@@ -8,6 +8,10 @@ fi
 
 source ./utils.sh
 
+# The scripts read these at Include time; the examples expect the defaults, so a
+# value set in the runner's environment must not reach them.
+unset SENTINEL_QUORUM SENTINEL_DOWN_AFTER_MILLISECONDS SENTINEL_FAILOVER_TIMEOUT SENTINEL_PARALLEL_SYNCS
+
 common_library_file="./common.sh"
 generate_common_library $common_library_file
 
@@ -517,12 +521,20 @@ master_host:redis-master"
 
       It "watches a failover for sentinel's default failover-timeout, 60 s, and 15 s more"
         When run "$BASH" -c 'unset SENTINEL_FAILOVER_TIMEOUT; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds $switchover_lock_wait_seconds"'
-        The output should eq "75 600"
+        The output should eq "75 625"
       End
 
       It "watches a failover for SENTINEL_FAILOVER_TIMEOUT and 15 s more, and waits longer for the lock"
         When run "$BASH" -c 'export SENTINEL_FAILOVER_TIMEOUT=180000; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds $switchover_lock_wait_seconds"'
-        The output should eq "195 720"
+        The output should eq "195 745"
+      End
+
+      # lock_switchover sizes the wait from the values sentinel has: the run
+      # that holds the lock pauses and watches for those, not for the env
+      It "sizes the lock wait from a down-after-milliseconds and a failover-timeout"
+        When call switchover_lock_wait_for 120000 300000
+        # 520 s, 120 s of pause, 300 s and 15 s of watch
+        The output should eq "955"
       End
 
       It "ignores a SENTINEL_FAILOVER_TIMEOUT that is not a positive integer"
