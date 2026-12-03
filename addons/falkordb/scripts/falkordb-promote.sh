@@ -73,7 +73,7 @@ promote_cli_ok() {
 # A pod that answers with an error, such as NOAUTH or LOADING, may well be a
 # master: the promotion fails rather than leave it out.
 read_pod_states() {
-  declare -gA pod_role pod_offset
+  declare -gA pod_role pod_offset pod_master
   unreachable_pods=""
   local fqdn info role first
   for fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
@@ -93,6 +93,12 @@ read_pod_states() {
     fi
     pod_role[$fqdn]="$role"
     pod_offset[$fqdn]=$(info_field "$info" master_repl_offset)
+    local master_host master_port
+    master_host=$(info_field "$info" master_host)
+    master_port=$(info_field "$info" master_port)
+    if [ "$role" = slave ] && [ -n "$master_host" ] && [ -n "$master_port" ]; then
+      pod_master[$fqdn]="$master_host $master_port"
+    fi
     echo "pod $fqdn: role $role, offset ${pod_offset[$fqdn]:-unknown}"
   done
 }
@@ -122,6 +128,7 @@ catch_up() {
   local ahead="$1" ahead_offset="$2" deadline info link offset
   echo "pod $ahead is ahead of $target_fqdn (offset $ahead_offset against ${pod_offset[$target_fqdn]}); catching up from it first."
   promote_cli_ok "$target_fqdn" REPLICAOF "$ahead" "${SERVICE_PORT:-6379}" || return 1
+  changed_masters="$changed_masters $target_fqdn"
   deadline=$(( $(date +%s) + PROMOTE_CATCH_UP_TIMEOUT ))
   while :; do
     info=$(promote_cli "$target_fqdn" INFO replication 2>/dev/null) || info=""
@@ -132,7 +139,7 @@ catch_up() {
       return 0
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "Error: $target_fqdn didn't catch up with $ahead within ${PROMOTE_CATCH_UP_TIMEOUT}s (link ${link:-unknown}, offset ${offset:-unknown} of $ahead_offset). It still replicates from $ahead; run the promotion again." >&2
+      echo "Error: $target_fqdn didn't catch up with $ahead within ${PROMOTE_CATCH_UP_TIMEOUT}s (link ${link:-unknown}, offset ${offset:-unknown} of $ahead_offset); run the promotion again." >&2
       return 1
     fi
     sleep_when_ut_mode_false "$PROMOTE_POLL_SECONDS"
@@ -168,6 +175,10 @@ promote() {
   # Sentinel connects as that user: the grant is taken back if anything after
   # it fails, so the cluster stays fenced.
   granted_pods=""
+  changed_masters=""
+  priority_pods=""
+  sentinel_granted_pods=""
+  registered_sentinels=""
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
     for fqdn in "${!pod_role[@]}"; do
       promote_cli_ok "$fqdn" ACL SETUSER default +slaveof +replicaof || { revoke_grants; return 1; }
@@ -175,6 +186,8 @@ promote() {
     done
   fi
   if ! promote_target; then
+    echo "The promotion failed; putting back what it changed, so the cluster stays fenced." >&2
+    roll_back
     revoke_grants
     return 1
   fi
@@ -182,6 +195,36 @@ promote() {
     echo "Warning: $unreachable_pods didn't answer; each follows $primary_host once REPLICATION_MODE is taken away and it restarts."
   fi
   echo "promoted $CURRENT_POD_NAME. Take REPLICATION_MODE away next."
+}
+
+# Undoes what promote_target changed, newest first, so a failed promotion
+# leaves the cluster fenced as it found it: no sentinel monitors it, the
+# sentinel account can't redirect a pod, no pod is promotable, and each pod
+# replicates from what it did before (fenced.invalid). A step that fails is
+# reported and the rest still run.
+roll_back() {
+  local fqdn sentinel prev master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
+  local sentinel_user="${REDIS_SENTINEL_USER:-kbreplicator-sentinel}"
+  for sentinel in $registered_sentinels; do
+    execute_sentinel_sub_command "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "SENTINEL REMOVE $master_name" >/dev/null ||
+      echo "Warning: sentinel $sentinel may still monitor $master_name; run SENTINEL REMOVE $master_name there." >&2
+  done
+  for fqdn in $sentinel_granted_pods; do
+    promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" -slaveof -replicaof ||
+      echo "Warning: couldn't take SLAVEOF back from $sentinel_user on $fqdn." >&2
+  done
+  for fqdn in $priority_pods; do
+    promote_cli_ok "$fqdn" CONFIG SET replica-priority 0 ||
+      echo "Warning: couldn't set replica-priority back to 0 on $fqdn." >&2
+  done
+  # The target comes first in the list, so it stops running as master before
+  # the others are pointed back.
+  for fqdn in $changed_masters; do
+    prev="${pod_master[$fqdn]:-}"
+    # shellcheck disable=SC2086 # "host port"
+    promote_cli_ok "$fqdn" REPLICAOF ${prev:-fenced.invalid 6379} ||
+      echo "Warning: couldn't point $fqdn back at ${prev:-fenced.invalid 6379}." >&2
+  done
 }
 
 revoke_grants() {
@@ -220,6 +263,7 @@ promote_target() {
     if ! is_empty "$ahead"; then
       catch_up "$ahead" "$ahead_offset" || return 1
     fi
+    changed_masters="$changed_masters $target_fqdn"
     promote_cli_ok "$target_fqdn" REPLICAOF NO ONE || return 1
     echo "$target_fqdn runs as master."
   else
@@ -228,8 +272,10 @@ promote_target() {
 
   resolve_primary_addr
   for fqdn in "${!pod_role[@]}"; do
+    priority_pods="$priority_pods $fqdn"
     promote_cli_ok "$fqdn" CONFIG SET replica-priority 100 || return 1
     if [ "$fqdn" != "$target_fqdn" ]; then
+      changed_masters="$changed_masters $fqdn"
       promote_cli_ok "$fqdn" REPLICAOF "$primary_host" "$primary_port" || return 1
       echo "$fqdn replicates from $primary_host:$primary_port."
     fi
@@ -249,6 +295,7 @@ register_promoted_pod() {
   for fqdn in "${!pod_role[@]}"; do
     account=$(promote_cli "$fqdn" ACL GETUSER "$sentinel_user" 2>/dev/null | tr -d '\r') || account=""
     if ! is_empty "$account"; then
+      sentinel_granted_pods="$sentinel_granted_pods $fqdn"
       promote_cli_ok "$fqdn" ACL SETUSER "$sentinel_user" +slaveof +replicaof || return 1
     fi
   done
@@ -257,6 +304,11 @@ register_promoted_pod() {
     # register_to_sentinel keeps whatever address a sentinel already monitors
     # the name at, so one that monitors another address forgets it first.
     addr=$(query_sentinel_master_addr "$sentinel" "$master_name") || return 1
+    # One that already monitors the pod (a run that got this far before)
+    # isn't this run's to undo.
+    if is_empty "$addr" || ! is_primary_addr "$addr"; then
+      registered_sentinels="$registered_sentinels $sentinel"
+    fi
     if ! is_empty "$addr" && ! is_primary_addr "$addr"; then
       echo "sentinel $sentinel monitors $master_name at $addr; removing it."
       execute_sentinel_sub_command "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "SENTINEL REMOVE $master_name" >/dev/null || return 1

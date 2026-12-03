@@ -31,6 +31,7 @@ Describe "falkordb-promote.sh"
     echo "$2" > "$STATE/$1.role"
     echo "$3" > "$STATE/$1.offset"
     echo "down" > "$STATE/$1.link"
+    echo "fenced.invalid 6379" > "$STATE/$1.master"
   }
   promote_cli() {
     local host="$1"
@@ -43,8 +44,9 @@ Describe "falkordb-promote.sh"
     fi
     case "$*" in
       "INFO replication")
-        printf 'role:%s\r\nmaster_repl_offset:%s\r\nmaster_link_status:%s\r\n' \
-          "$(cat "$STATE/$host.role")" "$(cat "$STATE/$host.offset")" "$(cat "$STATE/$host.link")"
+        printf 'role:%s\r\nmaster_host:%s\r\nmaster_port:%s\r\nmaster_repl_offset:%s\r\nmaster_link_status:%s\r\n' \
+          "$(cat "$STATE/$host.role")" "$(cut -d' ' -f1 "$STATE/$host.master")" "$(cut -d' ' -f2 "$STATE/$host.master")" \
+          "$(cat "$STATE/$host.offset")" "$(cat "$STATE/$host.link")"
         ;;
       "REPLICAOF NO ONE")
         echo master > "$STATE/$host.role"
@@ -52,6 +54,7 @@ Describe "falkordb-promote.sh"
         ;;
       REPLICAOF*)
         echo slave > "$STATE/$host.role"
+        echo "$2 $3" > "$STATE/$host.master"
         # A pod that replicates from another pod catches up with it, unless
         # STALLED says it doesn't.
         if [ -f "$STATE/$2.offset" ] && [ -z "${STALLED:-}" ]; then
@@ -262,6 +265,53 @@ Describe "falkordb-promote.sh"
     The status should be failure
     The stdout should include "removing it"
     The stderr should include "monitors graph-falkordb at '$P1 6379', not $P0 6379"
+  End
+
+  It "leaves the cluster fenced as it found it when a late step fails"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent,s-1.sent"
+    SENTINEL_ACCOUNT=1
+    # The second sentinel can't be registered.
+    register_to_sentinel() {
+      echo "register $*" >> "$STATE/calls"
+      [ "$1" = s-1.sent ] && return 1
+      echo "$3 $4" > "$STATE/sent-$1"
+    }
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    When call promote
+    The status should be failure
+    The stderr should include "The promotion failed; putting back what it changed"
+    The stdout should include "caught up"
+    The contents of file "$STATE/$P0.role" should eq "slave"
+    The contents of file "$STATE/$P0.master" should eq "fenced.invalid 6379"
+    The contents of file "$STATE/$P1.master" should eq "fenced.invalid 6379"
+    The contents of file "$STATE/$P2.master" should eq "fenced.invalid 6379"
+    The result of function calls should include "$P1 CONFIG SET replica-priority 0"
+    The result of function calls should include "$P2 ACL SETUSER kbreplicator-sentinel -slaveof -replicaof"
+    The result of function calls should include "sentinel s-0.sent SENTINEL REMOVE graph-falkordb"
+    The result of function calls should include "sentinel s-1.sent SENTINEL REMOVE graph-falkordb"
+  End
+
+  It "doesn't undo what a run that already succeeded did"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    echo "$P0 6379" > "$STATE/sent-s-0.sent"
+    pod "$P0" master 600
+    pod "$P1" slave 600
+    echo "$P0 6379" > "$STATE/$P1.master"
+    promote_cli_ok() {
+      echo "$1 ${*:2}" >> "$STATE/calls"
+      [ "$2 $3" = "CONFIG SET" ] && [ "$1" = "$P1" ] && return 1
+      promote_cli "$@" > /dev/null
+    }
+    When call promote
+    The status should be failure
+    The stderr should include "putting back"
+    The contents of file "$STATE/$P0.role" should eq "master"
+    The contents of file "$STATE/$P1.master" should eq "$P0 6379"
+    The result of function calls should not include "SENTINEL REMOVE"
   End
 
   It "fails, rather than leave it out, when a pod answers with an error"

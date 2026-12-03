@@ -1652,7 +1652,10 @@ It runs on the pod that holds the `primary` role and:
    one monitors the cluster at, then checks each one names this pod.
 
 On a cluster without a password the default user gets `REPLICAOF` back
-first; if the promotion fails, it is taken back, so the cluster stays fenced.
+first. If any step fails, the operation puts back what it changed: the
+Sentinels it registered forget the cluster, the Sentinel account and the
+default user lose `REPLICAOF` again, `replica-priority` goes back to `0`, and
+each pod replicates from what it did before, so the cluster stays fenced.
 
 A pod that doesn't answer is left out; it follows the new primary once it
 restarts without `REPLICATION_MODE`. Running it again after it succeeded
