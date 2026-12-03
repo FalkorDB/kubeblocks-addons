@@ -443,6 +443,47 @@ Describe "falkordb-promote.sh"
     The contents of file "$STATE/$P1.acl-kbreplicator-sentinel" should eq "$SENTINEL_RULES +slaveof +replicaof -replicaof"
   End
 
+  Describe "promote_cli()"
+    # The real one, not the mock above, in a shell of its own.
+    real_promote_cli() { sed -n '/^promote_cli() {/,/^}/p' ../scripts/falkordb-promote.sh; }
+
+    It "never switches tracing on, so a reply read with 2>&1 stays clean"
+      run_real() {
+        PROMOTE_CLI="$(real_promote_cli)" bash -c '
+          set +x
+          ut_mode=false
+          is_empty() { [ -z "$1" ]; }
+          set_xtrace_when_ut_mode_false() { set -x; }
+          unset_xtrace_when_ut_mode_false() { set +x; }
+          timeout() { shift; echo OK; }
+          eval "$PROMOTE_CLI"
+          REDIS_DEFAULT_PASSWORD=s3cret
+          first=$(promote_cli h REPLICAOF NO ONE 2>&1)
+          second=$(promote_cli h REPLICAOF NO ONE 2>&1)
+          case "$-" in *x*) tracing=on ;; *) tracing=off ;; esac
+          printf "%s|%s|%s" "$first" "$second" "$tracing"
+        '
+      }
+      When call run_real
+      The output should eq "OK|OK|off"
+    End
+
+    It "keeps tracing on when it was"
+      run_traced() {
+        PROMOTE_CLI="$(real_promote_cli)" bash -c '
+          is_empty() { [ -z "$1" ]; }
+          timeout() { shift; echo OK; }
+          eval "$PROMOTE_CLI"
+          set -x
+          promote_cli h PING >/dev/null 2>&1
+          case "$-" in *x*) echo on ;; *) echo off ;; esac
+        ' 2>/dev/null
+      }
+      When call run_traced
+      The output should eq "on"
+    End
+  End
+
   Describe "acl_lacks_replicaof()"
     getuser() { printf 'flags\non\ncommands\n%s\nkeys\n~*\n' "$RULES"; }
     promote_cli() { [ -n "${RULES:-}" ] && getuser; return 0; }

@@ -38,17 +38,20 @@ load_common_library() {
 # promote_cli <host> <redis-cli args...>: the password travels in REDISCLI_AUTH,
 # never on the command line, and none is sent when there is none.
 promote_cli() {
-  local host="$1" status=0
+  local host="$1" status=0 tracing=false
   shift
-  # xtrace would print the password with the assignment
-  unset_xtrace_when_ut_mode_false
+  # xtrace would print the password with the assignment. It is put back as it
+  # was, not switched on: callers read the reply with 2>&1, and a trace line
+  # such as "++ return 0" would land in it.
+  [[ $- == *x* ]] && tracing=true
+  set +x
   # shellcheck disable=SC2086 # REDIS_CLI_TLS_CMD holds several flags
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
     (unset REDISCLI_AUTH; timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@") || status=$?
   else
     REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 10 redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "${SERVICE_PORT:-6379}" "$@" || status=$?
   fi
-  set_xtrace_when_ut_mode_false
+  if $tracing; then set -x; fi
   return "$status"
 }
 
