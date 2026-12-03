@@ -38,8 +38,10 @@ write_pause_ms=""
 # when the pause ends (in ms since the epoch), while writes are paused
 fence_deadline_ms=""
 # how long a failover that has not switched by the end of the pause is still
-# watched: sentinel's failover-timeout (SENTINEL_FAILOVER_TIMEOUT, the value the
-# addon registers, 60 s by default) and 15 s more
+# watched: sentinel's failover-timeout and 15 s more. The failover-timeout is
+# read from sentinel when the watch starts; this, the value the addon registers
+# (SENTINEL_FAILOVER_TIMEOUT, 60 s by default), is used when it cannot be, and
+# sizes the lock wait below.
 sentinel_failover_timeout_ms=60000
 if [[ "${SENTINEL_FAILOVER_TIMEOUT:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_FAILOVER_TIMEOUT" -le 2147483647 ]; then
   sentinel_failover_timeout_ms=$SENTINEL_FAILOVER_TIMEOUT
@@ -371,22 +373,39 @@ get_sentinel_master_addrs() {
   done
 }
 
-# Prints the down-after-milliseconds of the first sentinel that answers, or
-# default_down_after_ms.
-get_sentinel_down_after_ms() {
+# usage: get_sentinel_master_setting <field> <default>
+# Prints the value of a SENTINEL master field (down-after-milliseconds,
+# failover-timeout) from the first sentinel that has one, or <default>. A
+# database keeps the settings it was created with, or changed with SENTINEL SET
+# since, so the live value counts, not this pod's env.
+get_sentinel_master_setting() {
+  local field="$1" default="$2"
   local master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
   local sentinel_pod_fqdn output value
   local -a sentinel_pod_fqdn_list
   IFS=',' read -ra sentinel_pod_fqdn_list <<< "${SENTINEL_POD_FQDN_LIST}"
   for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
     output=$(redis_config_get "$sentinel_pod_fqdn" "$SENTINEL_SERVICE_PORT" "$SENTINEL_PASSWORD" "SENTINEL master $master_name" 2>/dev/null) || continue
-    value=$(echo "${output//$'\r'/}" | sed -n '/^down-after-milliseconds$/{n;p;q;}')
-    if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ]; then
+    value=$(echo "${output//$'\r'/}" | sed -n "/^${field}\$/{n;p;q;}")
+    # at most 2^31-1: it is added to timestamps in signed arithmetic
+    if [[ "$value" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$value" -le 2147483647 ]; then
       echo "$value"
       return 0
     fi
   done
-  echo "$default_down_after_ms"
+  echo "$default"
+}
+
+# Prints the down-after-milliseconds of the first sentinel that answers, or
+# default_down_after_ms.
+get_sentinel_down_after_ms() {
+  get_sentinel_master_setting down-after-milliseconds "$default_down_after_ms"
+}
+
+# Prints the failover-timeout of the first sentinel that answers, or
+# sentinel_failover_timeout_ms.
+get_sentinel_failover_timeout_ms() {
+  get_sentinel_master_setting failover-timeout "$sentinel_failover_timeout_ms"
 }
 
 # Returns 0 when every replica that can be reached follows the primary and has
@@ -559,7 +578,7 @@ wait_for_sentinel_to_switch_master() {
 # soon as it does; what it acknowledged in between may be lost.
 failover_with_writes_paused() {
   local old_primary="$1"
-  local initial_addr caught_up=false switch_rc=0 failover_rc=0 pause_started_ms
+  local initial_addr caught_up=false switch_rc=0 failover_rc=0 pause_started_ms watch_seconds
   # Sentinels that disagree on the primary leave no address to tell the new one
   # from, so a stale answer could pass for the switch.
   initial_addr=$(get_sentinel_master_addrs | sort -u)
@@ -613,9 +632,10 @@ failover_with_writes_paused() {
     fence_deadline_ms=""
     echo "Warning: sentinel has not switched within the $write_pause_ms ms writes may stay paused; $old_primary takes writes again until it is demoted" >&2
     switch_rc=0
-    wait_for_sentinel_to_switch_master "$initial_addr" "$(( $(now_ms) + failover_watch_seconds * 1000 ))" 1 || switch_rc=$?
+    watch_seconds=$(( ($(get_sentinel_failover_timeout_ms) + 999) / 1000 + 15 ))
+    wait_for_sentinel_to_switch_master "$initial_addr" "$(( $(now_ms) + watch_seconds * 1000 ))" 1 || switch_rc=$?
     if [ $switch_rc -eq 1 ]; then
-      echo "Error: sentinel is still failing over from $initial_addr after another ${failover_watch_seconds}s" >&2
+      echo "Error: sentinel is still failing over from $initial_addr after another ${watch_seconds}s" >&2
     fi
     if [ $switch_rc -ne 0 ]; then
       return 1

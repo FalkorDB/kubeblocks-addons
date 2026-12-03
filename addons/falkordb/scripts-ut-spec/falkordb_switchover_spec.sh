@@ -480,6 +480,18 @@ master_host:redis-master"
         The output should eq "5000"
       End
 
+      It "reads the failover-timeout the first sentinel that answers has"
+        redis_config_get() { [ "$1" = "sentinel2" ] && printf '%s\r\n' name redis failover-timeout 120000; }
+        When call get_sentinel_failover_timeout_ms
+        The output should eq "120000"
+      End
+
+      It "falls back to the registered failover-timeout when no sentinel can be asked"
+        redis_config_get() { return 1; }
+        When call get_sentinel_failover_timeout_ms
+        The output should eq "60000"
+      End
+
       It "falls back to 30000 when no sentinel can be asked"
         redis_config_get() { return 1; }
         When call get_sentinel_down_after_ms
@@ -547,6 +559,7 @@ master_host:redis-master"
       execute_sentinel_failover() { failover_started=true; echo "failover"; return 0; }
       replicas_caught_up() { return 0; }
       get_sentinel_down_after_ms() { echo 5000; }
+      get_sentinel_failover_timeout_ms() { echo 60000; }
       # the old primary turns into a replica, the new one runs as a master
       check_redis_role() { if [ "$1" = "redis2" ]; then echo "primary"; else echo "secondary"; fi; }
 
@@ -619,8 +632,30 @@ master_host:redis-master"
         The line 1 of stdout should eq "rc=0"
         # under the pause, until it ends 5000 ms after it began
         The line 2 of stdout should eq "until +5000 at +0"
-        # then without it, from the pause's end, for failover_watch_seconds
+        # then without it, from the pause's end, for failover-timeout and 15 s
         The line 3 of stdout should eq "until +80000 at +5000"
+      End
+
+      It "watches a failover that outlasts the pause for the failover-timeout sentinel has"
+        get_sentinel_failover_timeout_ms() { echo 120000; }
+        failover_started=""
+        waits_file="./switch-waits"
+        : > "$waits_file"
+        # sentinel switches only once the pause has run out
+        wait_for_sentinel_to_switch_master() {
+          echo "$2 $fake_now_ms" >> "$waits_file"
+          if [ -z "$3" ]; then fake_now_ms=$2; return 1; fi
+          new_primary_host=redis2; new_primary_port=6379; return 0
+        }
+        watched() {
+          local started=$fake_now_ms
+          failover_with_writes_paused "redis1" >/dev/null 2>&1
+          sed -n 2p "$waits_file" | { read -r until at; echo "until +$((until - started)) at +$((at - started))"; }
+          rm -f "$waits_file"
+        }
+        When call watched
+        # 5000 ms of pause, then 120 s and 15 s more
+        The output should eq "until +140000 at +5000"
       End
 
       It "does not fail over when the replica scan outlasts the pause"

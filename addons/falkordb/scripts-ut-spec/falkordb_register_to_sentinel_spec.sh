@@ -469,6 +469,23 @@ Describe 'register_to_sentinel.sh'
       The output should eq "5000"
     End
 
+    # an invalid env fails even where a peer's value would take its place
+    It 'fails for an invalid env before it asks any sentinel'
+      KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
+      SENTINEL_POD_FQDN_LIST="sent-0.h,sent-1.h"
+      REDIS_POD_NAME_LIST='fdb-falkordb-0'
+      REDIS_POD_FQDN_LIST="fdb-falkordb-0.fdb-falkordb-headless.test.svc"
+      REDIS_COMPONENT_NAME='fdb-falkordb'
+      SENTINEL_DOWN_AFTER_MILLISECONDS=soon
+      query_sentinel_master_settings() { echo "asked $1"; echo "down-after-milliseconds 5000"; }
+      register_to_sentinel_for_redis() { echo "registered $1"; }
+      When call register_to_sentinel_wrapper
+      The status should be failure
+      The stdout should not include "keeping the settings"
+      The stdout should not include "registered"
+      The stderr should include "SENTINEL_DOWN_AFTER_MILLISECONDS='soon'"
+    End
+
     It 'makes the registration fail without touching a sentinel'
       KEEP_ESTABLISHED_SENTINEL_SETTINGS=true
       SENTINEL_POD_FQDN_LIST="sent-0.h,sent-1.h"

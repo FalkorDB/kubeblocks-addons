@@ -430,11 +430,13 @@ register_to_sentinel_wrapper() {
     master_name="$CUSTOM_SENTINEL_MASTER_NAME"
   fi
   sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
-  load_established_sentinel_settings || return 1
+  # The env first, before any sentinel is asked: a bad value fails even when
+  # the established settings would have taken its place.
   if ! validate_sentinel_settings; then
     echo "Error: invalid sentinel settings, not registering $master_name." >&2
     return 1
   fi
+  load_established_sentinel_settings || return 1
   if ! is_empty "$REBUILD_SENTINEL_POD_NAME"; then
     register_to_rebuilt_sentinel
     return $?
