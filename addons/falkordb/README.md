@@ -238,6 +238,18 @@ Sentinel answers. The switchover pauses writes for at most the
 `down-after-milliseconds` and watches a failover for the `failover-timeout` and
 15 s more.
 
+#### Default password
+
+Unless the Cluster names a Secret for the `default` account, KubeBlocks
+generates its password, a different one for each cluster. Releases of this
+addon before this change generated it from a fixed seed, and KubeBlocks
+derives the password from the seed alone, so every cluster they created has
+the same password, which anyone who reads this chart can work out. Moving such
+a cluster to a newer release keeps that password, since KubeBlocks doesn't
+regenerate the password of an account it already created. Restoring one of
+its backups can bring back the password it was taken with too. Such a cluster
+keeps the shared password until it is changed.
+
 #### Move a replication cluster to another addon version
 
 Each addon version installs its own ComponentDefinitions, such as
