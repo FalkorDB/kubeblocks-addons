@@ -562,12 +562,16 @@ spec:
           - name: POD_FQDN
             value: "$(CURRENT_POD_NAME).$(CURRENT_SHARD_COMPONENT_NAME)-headless.$(CLUSTER_NAMESPACE).svc.{{ $.Values.clusterDomain }}"
         command: [ "/scripts/{{ $falkordbClusterStartScripts }}" ]
+        # Not ready after about 30 s without an answer, the same time the
+        # cluster gives a node before it fails it (cluster-node-timeout). A
+        # single PING may take several seconds while the server builds a large
+        # index; that alone does not make the pod not ready.
         readinessProbe:
           initialDelaySeconds: 10
-          periodSeconds: 5
-          timeoutSeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 10
           successThreshold: 1
-          failureThreshold: 5
+          failureThreshold: 3
           exec:
             command:
               - sh

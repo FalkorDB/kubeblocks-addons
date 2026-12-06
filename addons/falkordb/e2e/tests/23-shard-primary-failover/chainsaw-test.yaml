@@ -24,9 +24,9 @@ spec:
     Deleting it does not work: the component's preStop hook keeps the server
     answering cluster bus pings for the full 30s grace period, and the pod is
     then back within about twelve seconds carrying the same node id and volume.
-    With `cluster-node-timeout` at 5s that window is too marginal to reliably
-    reach a FAIL verdict, so the test would be measuring pod restart latency
-    rather than failover. Freezing the server thread stops the cluster bus dead
+    With `cluster-node-timeout` at 30s the pod is back before any FAIL verdict,
+    which is the point of that timeout, so the test would see no failover at
+    all. Freezing the server thread stops the cluster bus dead
     while leaving the container alone, which is both deterministic and a fair
     model of the hung primary this feature exists to survive.
   steps:
@@ -128,11 +128,20 @@ spec:
               fdb_log "stalling primary $victim of shard $comp; expecting $heir to take over"
               fdb_log "asserting through $survivor"
 
+              # The default the addon ships: the stall below has to outlast it
+              # by a wide margin for the peers to reach a FAIL verdict.
+              timeout="$(fdb_cli "$NAMESPACE" "$victim" CONFIG GET cluster-node-timeout | tail -1)"
+              [ "$timeout" = "30000" ] || {
+                fdb_fail "cluster-node-timeout is ${timeout:-<none>}, expected 30000"
+                exit 1
+              }
+
               # DEBUG SLEEP blocks the server thread, so the cluster bus goes
-              # silent and the peers reach a FAIL verdict. The call returns only
-              # once the sleep is over, by which point the promotion has already
-              # happened and the old primary is rejoining as a replica.
-              fdb_cli "$NAMESPACE" "$victim" DEBUG SLEEP 40 >/dev/null
+              # silent and the peers reach a FAIL verdict about 30 s in. The call
+              # returns only once the sleep is over, by which point the promotion
+              # has already happened and the old primary is rejoining as a
+              # replica.
+              fdb_cli "$NAMESPACE" "$victim" DEBUG SLEEP 75 >/dev/null
               fdb_log "$victim is responsive again"
       catch:
         - events: {}

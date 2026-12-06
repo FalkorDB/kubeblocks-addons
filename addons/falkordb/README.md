@@ -1647,6 +1647,70 @@ spec:
       stop: false # set to `true` to stop all components
 ```
 
+#### Failure detection in a sharded cluster
+
+A shard's primary can be failed over only once the other nodes have not heard
+from it on the cluster bus for `cluster-node-timeout`, 30 s by default. FalkorDB can
+hold its server thread for many seconds at a time while it builds a large
+index, such as a full-text index over a large text property, and each replica
+does the same when it replays the build. With a shorter timeout the cluster
+takes that busy primary for a dead one and promotes a replica in the middle of
+the build. A node that has not heard from a primary for 30 s in all, counting
+any time it was busy before a restart as well as the restart itself, suspects
+it (`PFAIL`); once a majority of the primaries suspect it, the cluster marks it
+failed (`FAIL`) and a replica of it stands for election. A restart took about
+12 s in the e2e tests, so a primary that restarts while it is answering is back
+in time. A primary that is silent for longer, whether really gone or held by a
+build, is failed over a few seconds after it is marked failed, provided a
+replica of it is up and a majority of the primaries vote for that replica. A
+replica that does not win retries the election; until one wins or the primary
+comes back, the primary's slots are unavailable.
+
+The pod's readiness probe allows the same time: a PING that takes several
+seconds does not make the pod not ready, and about 30 s without an answer does.
+The pod is never restarted for not answering. The probe's window is fixed: with
+a larger `cluster-node-timeout`, a busy pod shows not ready after about 30 s
+while the cluster still counts it as up, and is ready again once it answers.
+
+`cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
+to 5 s; to change it on a database that still runs with that (check with
+`CONFIG GET cluster-node-timeout`), use a Reconfiguring operation whose
+`componentName` is the sharding's name, `shard` in
+`examples/falkordb/cluster-sharding.yaml`. It applies the value with
+`CONFIG SET` and restarts no pod. It also writes the value into every shard's
+`redis.conf`, which each pod reads when it starts, so the value survives a
+restart:
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-sharding-node-timeout
+  namespace: demo
+spec:
+  clusterName: falkordb-sharding
+  type: Reconfiguring
+  # KubeBlocks 1.2.0-alpha.1 never finishes a Reconfiguring operation on a
+  # sharding and holds the cluster's other operations behind it; the timeout
+  # lets them through (apecloud/kubeblocks#10459).
+  timeoutSeconds: 600
+  reconfigures:
+  - componentName: shard
+    parameters:
+    - key: cluster-node-timeout
+      value: '30000'
+```
+
+On that KubeBlocks version the new value may not reach every running server.
+Run `CONFIG GET cluster-node-timeout` on every pod of every shard, not one pod
+per shard, and `CONFIG SET cluster-node-timeout 30000` on each pod that reports
+any other value. `CONFIG SET` alone changes only the running server: without the
+Reconfiguring operation a pod that restarts goes back to the value in its
+`redis.conf`.
+
+If an index build still holds a primary for longer than the timeout, raise it
+for the duration of the build and set it back afterwards.
+
 ## Reference
 
 [^1]: Sentinel: <https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/>
