@@ -144,6 +144,29 @@ spec:
           valueFrom:
             envRef:
               envName: REDIS_HOST_NETWORK_PORT
+        ## The sentinel settings the Cluster sets in componentSpecs[].env, used only
+        ## when no established sentinel reports them (see
+        ## KEEP_ESTABLISHED_SENTINEL_SETTINGS below). Absent unless the Cluster sets them.
+        - name: SENTINEL_QUORUM
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_QUORUM
+        - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_DOWN_AFTER_MILLISECONDS
+        - name: SENTINEL_FAILOVER_TIMEOUT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_FAILOVER_TIMEOUT
+        - name: SENTINEL_PARALLEL_SYNCS
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_PARALLEL_SYNCS
   parametersSchema:
     openAPIV3Schema:
       properties:
@@ -169,6 +192,11 @@ spec:
             - name: register-to-sentinel
               image: {{ include "falkordb.defaultImage" . }}
               imagePullPolicy: IfNotPresent
+              env:
+                ## the database already runs: re-registering keeps the settings
+                ## (quorum, down-after-milliseconds, ...) its sentinels have
+                - name: KEEP_ESTABLISHED_SENTINEL_SETTINGS
+                  value: "true"
               command:
                 - bash
                 - -c

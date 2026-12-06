@@ -27,6 +27,33 @@ test || __() {
 # Set by the falkordb-register-to-sentinel OpsDefinition after a sentinel pod was
 # rebuilt: only that sentinel is registered, the others already monitor the master.
 REBUILD_SENTINEL_POD_NAME=${REBUILD_SENTINEL_POD_NAME:-""}
+# The settings sentinel monitors the primary with. Each can be set for one
+# database through an env var in the Cluster's componentSpecs[].env, which
+# KubeBlocks adds to every container of the component, the lifecycle actions'
+# included:
+#   SENTINEL_QUORUM                   sentinels that must agree the primary is down (2)
+#   SENTINEL_DOWN_AFTER_MILLISECONDS  how long it must stay unreachable first (30000)
+#   SENTINEL_FAILOVER_TIMEOUT         failover-timeout in milliseconds (60000)
+#   SENTINEL_PARALLEL_SYNCS           replicas resynced at once after a failover (1)
+# 30 s down-after rides out a primary that restarts (it is back in about 5 s):
+# with a shorter time sentinel fails over a primary that has already restarted
+# and taken writes, and those writes are lost. A value that is not a positive
+# integer of at most 2147483647 fails the registration rather than being ignored.
+default_sentinel_quorum=2
+default_sentinel_down_after_ms=30000
+default_sentinel_failover_timeout_ms=60000
+default_sentinel_parallel_syncs=1
+# Set by the falkordb-register-to-sentinel OpsDefinition: the database already
+# runs, so the settings the established sentinels have win over the env, which
+# may predate a change made to them since (see load_established_sentinel_settings).
+KEEP_ESTABLISHED_SENTINEL_SETTINGS=${KEEP_ESTABLISHED_SENTINEL_SETTINGS:-"false"}
+# The settings read from an established sentinel, in established_<field> with
+# the dashes of the sentinel field name as underscores (no associative array, so
+# that the script still parses in bash 3).
+established_quorum=""
+established_down_after_milliseconds=""
+established_failover_timeout=""
+established_parallel_syncs=""
 redis_announce_host_value=""
 redis_announce_port_value=""
 redis_default_service_port=${SERVICE_PORT:-6379}
@@ -130,24 +157,89 @@ parse_redis_primary_announce_addr() {
   fi
 }
 
+# the sentinel fields this script sets for the master it registers
+sentinel_setting_fields=(quorum down-after-milliseconds failover-timeout parallel-syncs)
+
+# A positive integer of at most 2147483647 (2^31-1), the same limit the start and
+# switchover scripts apply to the env.
+is_valid_sentinel_setting() {
+  [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$1" -le 2147483647 ]
+}
+
+# usage: sentinel_setting_env_name <field>
+sentinel_setting_env_name() {
+  case $1 in
+    quorum) echo "SENTINEL_QUORUM" ;;
+    down-after-milliseconds) echo "SENTINEL_DOWN_AFTER_MILLISECONDS" ;;
+    failover-timeout) echo "SENTINEL_FAILOVER_TIMEOUT" ;;
+    parallel-syncs) echo "SENTINEL_PARALLEL_SYNCS" ;;
+    *) echo "Error: unknown sentinel setting $1" >&2; return 1 ;;
+  esac
+}
+
+# usage: sentinel_setting_default <field>
+sentinel_setting_default() {
+  case $1 in
+    quorum) echo "$default_sentinel_quorum" ;;
+    down-after-milliseconds) echo "$default_sentinel_down_after_ms" ;;
+    failover-timeout) echo "$default_sentinel_failover_timeout_ms" ;;
+    parallel-syncs) echo "$default_sentinel_parallel_syncs" ;;
+    *) echo "Error: unknown sentinel setting $1" >&2; return 1 ;;
+  esac
+}
+
+# usage: resolve_sentinel_setting <field>
+# Prints the value to register: the one the established sentinels have (only
+# set when KEEP_ESTABLISHED_SENTINEL_SETTINGS is true), else the env var's,
+# else the default. Fails for an env value that is not valid.
+resolve_sentinel_setting() {
+  local field=$1 env_name value established_var
+  established_var="established_${field//-/_}"
+  value="${!established_var:-}"
+  if ! is_empty "$value"; then
+    echo "$value"
+    return 0
+  fi
+  env_name=$(sentinel_setting_env_name "$field") || return 1
+  value="${!env_name:-}"
+  if is_empty "$value"; then
+    sentinel_setting_default "$field"
+    return
+  fi
+  if ! is_valid_sentinel_setting "$value"; then
+    echo "Error: $env_name='$value' is not a positive integer of at most 2147483647" >&2
+    return 1
+  fi
+  echo "$value"
+}
+
+# Checks every setting before any sentinel is touched, so that a bad value
+# fails the registration instead of leaving the sentinels half configured.
+validate_sentinel_settings() {
+  local field failed=0
+  for field in "${sentinel_setting_fields[@]}"; do
+    resolve_sentinel_setting "$field" > /dev/null || failed=1
+  done
+  return $failed
+}
+
 construct_sentinel_sub_command() {
   local command=$1
   local master_name=$2
   local redis_primary_host=$3
   local redis_primary_port=$4
 
+  local value
   case $command in
     "monitor")
-      echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
+      value=$(resolve_sentinel_setting quorum) || return 1
+      echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port $value"
       ;;
-    "down-after-milliseconds")
-      echo "SENTINEL set $master_name down-after-milliseconds 5000"
-      ;;
-    "failover-timeout")
-      echo "SENTINEL set $master_name failover-timeout 60000"
-      ;;
-    "parallel-syncs")
-      echo "SENTINEL set $master_name parallel-syncs 1"
+    # quorum too: SENTINEL monitor sets it only for a master the sentinel does
+    # not monitor yet, and is skipped for one it does
+    "quorum"|"down-after-milliseconds"|"failover-timeout"|"parallel-syncs")
+      value=$(resolve_sentinel_setting "$command") || return 1
+      echo "SENTINEL set $master_name $command $value"
       ;;
     "auth-user")
       echo "SENTINEL set $master_name auth-user $REDIS_SENTINEL_USER"
@@ -254,19 +346,19 @@ register_to_sentinel() {
   if is_empty "$master_addr"; then
     echo "Sentinel is not monitoring $master_name. Registering it..."
     # Register the FalkorDB primary with Sentinel
-    sentinel_monitor_cmd="SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
+    sentinel_monitor_cmd=$(construct_sentinel_sub_command "monitor" "$master_name" "$redis_primary_host" "$redis_primary_port") || exit 1
     call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_monitor_cmd" || exit 1
   else
     echo "Sentinel is already monitoring $master_name at $master_addr. Skipping monitor registration."
   fi
   #configure the FalkorDB primary with Sentinel
-  sentinel_configure_commands=("down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
+  sentinel_configure_commands=("quorum" "down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
   if [ "$IS_REDIS5" != "true" ]; then
     sentinel_configure_commands+=("auth-user")
   fi
   for cmd in "${sentinel_configure_commands[@]}"
   do
-    sentinel_cli_cmd=$(construct_sentinel_sub_command "$cmd" "$master_name" "$redis_primary_host" "$redis_primary_port")
+    sentinel_cli_cmd=$(construct_sentinel_sub_command "$cmd" "$master_name" "$redis_primary_host" "$redis_primary_port") || exit 1
     if [ -n "$sentinel_cli_cmd" ]; then
        call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_cli_cmd" || exit 1
     fi
@@ -340,6 +432,13 @@ register_to_sentinel_wrapper() {
     master_name="$CUSTOM_SENTINEL_MASTER_NAME"
   fi
   sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
+  # The env first, before any sentinel is asked: a bad value fails even when
+  # the established settings would have taken its place.
+  if ! validate_sentinel_settings; then
+    echo "Error: invalid sentinel settings, not registering $master_name." >&2
+    return 1
+  fi
+  load_established_sentinel_settings || return 1
   if ! is_empty "$REBUILD_SENTINEL_POD_NAME"; then
     register_to_rebuilt_sentinel
     return $?
@@ -387,6 +486,105 @@ query_sentinel_master_addr() {
     return 1
   fi
   echo "$host $port"
+}
+
+# usage: query_sentinel_master_settings <sentinel_host> <master_name>
+# Prints `<field> <value>` for each of sentinel_setting_fields the sentinel has
+# for the master, and nothing when it does not monitor it. Fails, with the
+# reason on stderr, when the sentinel cannot be asked: redis-cli exits 0 for an
+# error reply such as NOAUTH, so the reply is checked as well.
+query_sentinel_master_settings() {
+  local sentinel_host=$1
+  local master_name=$2
+  local sentinel_port=${SENTINEL_SERVICE_PORT:-26379}
+  local output="" status=0 field value xtrace_was_on=false
+  # The password is an argument, so it is not traced. The caller may already
+  # have tracing off, so it is restored, not forced on.
+  case $- in *x*) xtrace_was_on=true ;; esac
+  set +x
+  # REDIS_CLI_TLS_CMD holds several flags, so it is split on purpose.
+  # shellcheck disable=SC2086
+  if is_empty "$SENTINEL_PASSWORD"; then
+    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" SENTINEL master "$master_name" 2>&1) || status=$?
+  else
+    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" --no-auth-warning SENTINEL master "$master_name" 2>&1) || status=$?
+  fi
+  if [ "$xtrace_was_on" = true ]; then set -x; fi
+  output=${output//$'\r'/}
+  if [ $status -ne 0 ]; then
+    echo "sentinel $sentinel_host cannot be reached: $output" >&2
+    return 1
+  fi
+  if [[ "$output" == *"No such master"* ]]; then
+    return 0
+  fi
+  if [[ "$output" != *$'\n'* ]]; then
+    echo "sentinel $sentinel_host answered with an error: $output" >&2
+    return 1
+  fi
+  for field in "${sentinel_setting_fields[@]}"; do
+    value=$(echo "$output" | sed -n "/^${field}\$/{n;p;q;}")
+    if is_valid_sentinel_setting "$value"; then
+      echo "$field $value"
+    fi
+  done
+}
+
+# usage: load_established_sentinel_settings
+# Only when KEEP_ESTABLISHED_SENTINEL_SETTINGS is true, that is when the ops
+# registers a database that already runs: sets the established_* settings to
+# the ones most sentinels that monitor the master report, so that
+# re-registering keeps the settings the database has, which may differ from the
+# env (set at creation) and the defaults (which change between addon versions).
+# Not the first sentinel's: a run cut short between SENTINEL monitor and the
+# SENTINEL set commands leaves one sentinel with Redis's own defaults, and a
+# retry must not copy those to the others. The rebuilt sentinel
+# (REBUILD_SENTINEL_POD_NAME) is never asked: it has lost its settings.
+# Fails when sentinels disagree with no majority, or when none reported settings
+# and some could not be asked: they may well have them, and registering the
+# configured ones instead would overwrite the settings the database runs with.
+load_established_sentinel_settings() {
+  local sentinel_pod_fqdn settings reports="" counts top total field value unanswered=0
+  if [ "$KEEP_ESTABLISHED_SENTINEL_SETTINGS" != "true" ]; then
+    return 0
+  fi
+  for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
+    if ! is_empty "$REBUILD_SENTINEL_POD_NAME" && [[ "$sentinel_pod_fqdn" == "$REBUILD_SENTINEL_POD_NAME."* ]]; then
+      continue
+    fi
+    if ! settings=$(query_sentinel_master_settings "$sentinel_pod_fqdn" "$master_name"); then
+      unanswered=$((unanswered + 1))
+      continue
+    fi
+    if is_empty "$settings"; then
+      continue
+    fi
+    # one line per sentinel, `field=value` pairs in the order of sentinel_setting_fields
+    reports+="$(echo "$settings" | tr ' ' '=' | paste -sd, -)"$'\n'
+  done
+  if is_empty "$reports"; then
+    if [ "$unanswered" -gt 0 ]; then
+      echo "Error: no reachable sentinel reported settings for $master_name and $unanswered could not be asked; not registering, so that the settings it runs with are not overwritten. Retry once the sentinels are reachable." >&2
+      return 1
+    fi
+    echo "no established sentinel reported settings for $master_name, using the configured ones."
+    return 0
+  fi
+  # "<count> <settings>" lines, the most reported first
+  counts=$(printf '%s' "$reports" | sort | uniq -c | sort -rn)
+  top=$(echo "$counts" | sed -n 1p | awk '{print $1}')
+  total=$(echo "$counts" | awk '{n += $1} END {print n + 0}')
+  # more than half of the reports, not just the most: with 4 sentinels a 2-1-1
+  # split has no majority
+  if [ $((top * 2)) -le "$total" ]; then
+    echo "Error: the sentinels disagree on the settings for $master_name, with no majority: $(echo "$counts" | awk '{print $2 " (" $1 ")"}' | paste -sd' ' -); not registering. Set them with SENTINEL SET on every sentinel, then retry." >&2
+    return 1
+  fi
+  settings=$(echo "$counts" | sed -n 1p | awk '{print $2}')
+  while IFS='=' read -r field value; do
+    printf -v "established_${field//-/_}" '%s' "$value"
+  done <<< "$(echo "$settings" | tr ',' '\n')"
+  echo "keeping the settings $top sentinel(s) have for $master_name: $settings"
 }
 
 # The master as the established sentinels see it now. After a failover this is no

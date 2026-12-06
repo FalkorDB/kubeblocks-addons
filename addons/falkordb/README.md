@@ -191,6 +191,90 @@ kubectl get cd falkordb -oyaml | yq '.spec.topologies[] | select(.name=="replica
 The same order applies to updates, including starting a stopped cluster: a
 FalkorDB replica with data refuses to start while no Sentinel is up.
 
+#### Sentinel settings
+
+The Sentinels monitor the primary with the settings below. Set them for one
+database through `env` on its FalkorDB (data) component, when the cluster is
+created. KubeBlocks adds that env to every container of the component, the
+lifecycle actions included, and the `postProvision` action registers the
+primary with these values:
+
+| Env | Sentinel setting | Default |
+|---|---|---|
+| `SENTINEL_QUORUM` | quorum (`SENTINEL monitor`, then `SENTINEL SET`) | `2` |
+| `SENTINEL_DOWN_AFTER_MILLISECONDS` | `down-after-milliseconds` | `30000` |
+| `SENTINEL_FAILOVER_TIMEOUT` | `failover-timeout` (ms) | `60000` |
+| `SENTINEL_PARALLEL_SYNCS` | `parallel-syncs` | `1` |
+
+```yaml
+# snippet of cluster.yaml
+spec:
+  componentSpecs:
+    - name: falkordb
+      env:
+        - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+          value: "30000"
+```
+
+Each value has to be a positive integer of at most 2147483647; any other value
+fails the registration, so the cluster does not come up with a setting nobody
+asked for. Keep the quorum at most the number of Sentinels, or no failover can
+ever happen.
+
+`down-after-milliseconds` is how long the primary has to stay unreachable
+before it is failed over. The 30 s default rides out a primary that restarts:
+it is back in about 5 s, and with a shorter time Sentinel fails it over just
+after it has restarted and taken writes, which the failover then discards. A
+primary that is really gone (a lost node) is failed over about 30 s after it
+went.
+
+The settings are applied when the cluster is created. A Sentinel that joins
+later, or one rebuilt with the `falkordb-register-to-sentinel` OpsDefinition,
+copies them from the Sentinels already running, so a change made later with
+`SENTINEL SET` on every Sentinel is kept. The start script reads
+`down-after-milliseconds` from the Sentinels, and the switchover reads both
+`down-after-milliseconds` and `failover-timeout`; each uses the env only when no
+Sentinel answers. The switchover pauses writes for at most the
+`down-after-milliseconds` and watches a failover for the `failover-timeout` and
+15 s more.
+
+#### Default password
+
+Unless the Cluster names a Secret for the `default` account, KubeBlocks
+generates its password, a different one for each cluster. Releases of this
+addon before this change generated it from a fixed seed, and KubeBlocks
+derives the password from the seed alone, so every cluster they created has
+the same password, which anyone who reads this chart can work out. Moving such
+a cluster to a newer release keeps that password, since KubeBlocks doesn't
+regenerate the password of an account it already created. Restoring one of
+its backups can bring back the password it was taken with too. Such a cluster
+keeps the shared password until it is changed.
+
+KubeBlocks generates the password with Go's `math/rand`, seeded from the
+current time, not with a cryptographic random generator, and the password is
+10 characters long. To use a stronger one, put it in a Secret and name the
+Secret in the component's `systemAccounts`. The Sentinel component has a
+`default` account of its own, so give it one separately if it should use a
+Secret too:
+
+```yaml
+# snippet of cluster.yaml
+spec:
+  componentSpecs:
+    - name: falkordb
+      systemAccounts:
+        - name: default
+          secretRef:
+            name: falkordb-default-password  # holds a `password` key
+            namespace: demo
+    - name: falkordb-sent
+      systemAccounts:
+        - name: default
+          secretRef:
+            name: falkordb-sent-default-password
+            namespace: demo
+```
+
 #### Move a replication cluster to another addon version
 
 Each addon version installs its own ComponentDefinitions, such as
@@ -1649,7 +1733,9 @@ It runs on the pod that holds the `primary` role and:
 
 1. refuses unless `REPLICATION_MODE` is `fenced`; when another pod already
    runs as master; when a pod answers with an error, such as `NOAUTH`, so its
-   role is unknown; or when this pod was promoted by hand behind another pod;
+   role is unknown; when this pod was promoted by hand behind another pod; or
+   when a pod still replicates from the source, because it hasn't restarted
+   fenced yet and would log in to the promoted pod with the source's account;
 2. reads every pod's replication offset. If another pod received more of the
    old source's stream, this pod replicates from it until it has caught up;
 3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets
@@ -1699,6 +1785,70 @@ one you promote and each one you point at it.
 
 With TLS, the follower checks the source's certificate against its own CA, so
 both have to share one.
+
+#### Failure detection in a sharded cluster
+
+A shard's primary can be failed over only once the other nodes have not heard
+from it on the cluster bus for `cluster-node-timeout`, 30 s by default. FalkorDB can
+hold its server thread for many seconds at a time while it builds a large
+index, such as a full-text index over a large text property, and each replica
+does the same when it replays the build. With a shorter timeout the cluster
+takes that busy primary for a dead one and promotes a replica in the middle of
+the build. A node that has not heard from a primary for 30 s in all, counting
+any time it was busy before a restart as well as the restart itself, suspects
+it (`PFAIL`); once a majority of the primaries suspect it, the cluster marks it
+failed (`FAIL`) and a replica of it stands for election. A restart took about
+12 s in the e2e tests, so a primary that restarts while it is answering is back
+in time. A primary that is silent for longer, whether really gone or held by a
+build, is failed over a few seconds after it is marked failed, provided a
+replica of it is up and a majority of the primaries vote for that replica. A
+replica that does not win retries the election; until one wins or the primary
+comes back, the primary's slots are unavailable.
+
+The pod's readiness probe allows the same time: a PING that takes several
+seconds does not make the pod not ready, and about 30 s without an answer does.
+The pod is never restarted for not answering. The probe's window is fixed: with
+a larger `cluster-node-timeout`, a busy pod shows not ready after about 30 s
+while the cluster still counts it as up, and is ready again once it answers.
+
+`cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
+to 5 s; to change it on a database that still runs with that (check with
+`CONFIG GET cluster-node-timeout`), use a Reconfiguring operation whose
+`componentName` is the sharding's name, `shard` in
+`examples/falkordb/cluster-sharding.yaml`. It applies the value with
+`CONFIG SET` and restarts no pod. It also writes the value into every shard's
+`redis.conf`, which each pod reads when it starts, so the value survives a
+restart:
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-sharding-node-timeout
+  namespace: demo
+spec:
+  clusterName: falkordb-sharding
+  type: Reconfiguring
+  # KubeBlocks 1.2.0-alpha.1 never finishes a Reconfiguring operation on a
+  # sharding and holds the cluster's other operations behind it; the timeout
+  # lets them through (apecloud/kubeblocks#10459).
+  timeoutSeconds: 600
+  reconfigures:
+  - componentName: shard
+    parameters:
+    - key: cluster-node-timeout
+      value: '30000'
+```
+
+On that KubeBlocks version the new value may not reach every running server.
+Run `CONFIG GET cluster-node-timeout` on every pod of every shard, not one pod
+per shard, and `CONFIG SET cluster-node-timeout 30000` on each pod that reports
+any other value. `CONFIG SET` alone changes only the running server: without the
+Reconfiguring operation a pod that restarts goes back to the value in its
+`redis.conf`.
+
+If an index build still holds a primary for longer than the timeout, raise it
+for the duration of the build and set it back afterwards.
 
 ## Reference
 

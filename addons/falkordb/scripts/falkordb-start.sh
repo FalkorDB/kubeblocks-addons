@@ -39,9 +39,14 @@ retry_delay_second=2
 # The start waits for a sentinel failing this pod over (see build_replicaof_config)
 # for no longer than sentinel's node-down timeout, down-after-milliseconds: past
 # that, an HA setup is in downtime. It is read from sentinel's replies, and this,
-# the value the addon registers, is used until one comes. Setting
+# the value the addon registers (the SENTINEL_DOWN_AFTER_MILLISECONDS env of the
+# Cluster, or 30000), is used until one comes. Setting
 # sentinel_failover_wait_ms overrides it.
-default_down_after_ms=5000
+default_down_after_ms=30000
+# at most 2^31-1, the limit the registration accepts
+if [[ "${SENTINEL_DOWN_AFTER_MILLISECONDS:-}" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$SENTINEL_DOWN_AFTER_MILLISECONDS" -le 2147483647 ]; then
+  default_down_after_ms=$SENTINEL_DOWN_AFTER_MILLISECONDS
+fi
 sentinel_failover_wait_ms=""
 sentinel_failover_wait_delay_ms=1000
 # Each round asks every sentinel at once, each for at most this long, so one
@@ -455,7 +460,12 @@ wait_while_sentinel_fails_over_current_pod() {
       fi
       reply=$(cat "$replies/$i")
       read -r flags down_after <<< "$reply"
-      if [ "$budget_known" != true ] && [[ "$down_after" =~ ^[0-9]+$ ]] && [ "$down_after" -gt 0 ]; then
+      if [ "$budget_known" != true ] && [[ "$down_after" =~ ^[1-9][0-9]*$ ]]; then
+        # capped at 2^31-1: a larger value would wrap the deadline below and
+        # end the wait at once, while a failover may still be running
+        if [ "${#down_after}" -gt 10 ] || [ "$down_after" -gt 2147483647 ]; then
+          down_after=2147483647
+        fi
         budget_ms=$down_after
         deadline=$((started + budget_ms))
         budget_known=true

@@ -296,6 +296,11 @@ The `default` system account, rendered under whichever spelling of the password
 policy field the target KubeBlocks release serves. See `systemAccountPasswordField`
 in values.yaml - an unknown field here is pruned rather than rejected, which
 leaves the server passwordless, so the name has to match the release.
+
+There is no `seed`: KubeBlocks derives the password from the seed alone, so a
+fixed one gave every cluster the same password. Without it each cluster gets a
+password of its own. KubeBlocks keeps the password of an account it already
+created, so clusters made with the seed keep theirs until it is changed.
 */ -}}
 {{- define "falkordb.systemAccounts" -}}
 systemAccounts:
@@ -306,7 +311,6 @@ systemAccounts:
       numDigits: 5
       numSymbols: 0
       letterCase: MixedCases
-      seed: 5wM4uhmKV1Ohy087
 {{- end -}}
 
 {{- define "kblib.syncer.policyRules" -}}

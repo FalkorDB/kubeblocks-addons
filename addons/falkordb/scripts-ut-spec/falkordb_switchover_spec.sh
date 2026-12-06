@@ -8,6 +8,10 @@ fi
 
 source ./utils.sh
 
+# The scripts read these at Include time; the examples expect the defaults, so a
+# value set in the runner's environment must not reach them.
+unset SENTINEL_QUORUM SENTINEL_DOWN_AFTER_MILLISECONDS SENTINEL_FAILOVER_TIMEOUT SENTINEL_PARALLEL_SYNCS
+
 common_library_file="./common.sh"
 generate_common_library $common_library_file
 
@@ -487,6 +491,77 @@ master_host:redis-master"
       End
     End
 
+    Context "get_sentinel_down_after_ms()"
+      It "prints the down-after-milliseconds the first sentinel that answers has"
+        redis_config_get() { [ "$1" = "sentinel2" ] && printf '%s\r\n' name redis flags master down-after-milliseconds 5000; }
+        When call get_sentinel_down_after_ms
+        The output should eq "5000"
+      End
+
+      # SENTINEL SET takes larger values; one would wrap the deadlines
+      It "caps a failover-timeout above 2^31-1"
+        redis_config_get() { printf '%s\r\n' name redis failover-timeout 99999999999999999999; }
+        When call get_sentinel_failover_timeout_ms
+        The output should eq "2147483647"
+      End
+
+      It "reads the failover-timeout the first sentinel that answers has"
+        redis_config_get() { [ "$1" = "sentinel2" ] && printf '%s\r\n' name redis failover-timeout 120000; }
+        When call get_sentinel_failover_timeout_ms
+        The output should eq "120000"
+      End
+
+      It "falls back to the registered failover-timeout when no sentinel can be asked"
+        redis_config_get() { return 1; }
+        When call get_sentinel_failover_timeout_ms
+        The output should eq "60000"
+      End
+
+      It "falls back to 30000 when no sentinel can be asked"
+        redis_config_get() { return 1; }
+        When call get_sentinel_down_after_ms
+        The output should eq "30000"
+      End
+
+      It "falls back to SENTINEL_DOWN_AFTER_MILLISECONDS when it is set"
+        When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=12000; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
+        The output should eq "12000"
+      End
+
+      It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS that is not a positive integer"
+        When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=abc; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
+        The output should eq "30000"
+      End
+
+      It "watches a failover for sentinel's default failover-timeout, 60 s, and 15 s more"
+        When run "$BASH" -c 'unset SENTINEL_FAILOVER_TIMEOUT; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds $switchover_lock_wait_seconds"'
+        The output should eq "75 625"
+      End
+
+      It "watches a failover for SENTINEL_FAILOVER_TIMEOUT and 15 s more, and waits longer for the lock"
+        When run "$BASH" -c 'export SENTINEL_FAILOVER_TIMEOUT=180000; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds $switchover_lock_wait_seconds"'
+        The output should eq "195 745"
+      End
+
+      # lock_switchover sizes the wait from the values sentinel has: the run
+      # that holds the lock pauses and watches for those, not for the env
+      It "sizes the lock wait from a down-after-milliseconds and a failover-timeout"
+        When call switchover_lock_wait_for 120000 300000
+        # 520 s, 120 s of pause, 300 s and 15 s of watch
+        The output should eq "955"
+      End
+
+      It "ignores a SENTINEL_FAILOVER_TIMEOUT that is not a positive integer"
+        When run "$BASH" -c 'export SENTINEL_FAILOVER_TIMEOUT=-1; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$failover_watch_seconds"'
+        The output should eq "75"
+      End
+
+      It "ignores a SENTINEL_DOWN_AFTER_MILLISECONDS above 2^31-1"
+        When run "$BASH" -c 'export SENTINEL_DOWN_AFTER_MILLISECONDS=2147483648; __SOURCED__=1; source ../scripts/falkordb-switchover.sh; echo "$default_down_after_ms"'
+        The output should eq "30000"
+      End
+    End
+
     Context "sentinel_may_be_failing_over()"
       It "is true while a sentinel marks the failover in progress"
         redis_config_get() { if [ "$1" = "sentinel2" ]; then printf '%s\n' name redis flags "master,failover_in_progress"; else printf '%s\n' name redis flags master; fi; }
@@ -517,6 +592,7 @@ master_host:redis-master"
       execute_sentinel_failover() { failover_started=true; echo "failover"; return 0; }
       replicas_caught_up() { return 0; }
       get_sentinel_down_after_ms() { echo 5000; }
+      get_sentinel_failover_timeout_ms() { echo 60000; }
       # the old primary turns into a replica, the new one runs as a master
       check_redis_role() { if [ "$1" = "redis2" ]; then echo "primary"; else echo "secondary"; fi; }
 
@@ -589,8 +665,44 @@ master_host:redis-master"
         The line 1 of stdout should eq "rc=0"
         # under the pause, until it ends 5000 ms after it began
         The line 2 of stdout should eq "until +5000 at +0"
-        # then without it, from the pause's end, for failover_watch_seconds
+        # then without it, from the pause's end, for failover-timeout and 15 s
         The line 3 of stdout should eq "until +80000 at +5000"
+      End
+
+      # A sentinel that does not answer must not hold the watch up once the
+      # pause has run out, while the old primary takes writes again.
+      It "reads the failover-timeout before it pauses writes"
+        failover_started=""
+        order_file="./switch-order"
+        : > "$order_file"
+        get_sentinel_failover_timeout_ms() { echo "read failover-timeout" >> "$order_file"; echo 60000; }
+        execute_sub_command() { echo "cmd $1: $4" >> "$order_file"; return 0; }
+        ordered() { failover_with_writes_paused "redis1" >/dev/null 2>&1; sed -n 1,2p "$order_file"; rm -f "$order_file"; }
+        When call ordered
+        The line 1 of output should eq "read failover-timeout"
+        The line 2 of output should eq "cmd redis1: CLIENT PAUSE 5000 WRITE"
+      End
+
+      It "watches a failover that outlasts the pause for the failover-timeout sentinel has"
+        get_sentinel_failover_timeout_ms() { echo 120000; }
+        failover_started=""
+        waits_file="./switch-waits"
+        : > "$waits_file"
+        # sentinel switches only once the pause has run out
+        wait_for_sentinel_to_switch_master() {
+          echo "$2 $fake_now_ms" >> "$waits_file"
+          if [ -z "$3" ]; then fake_now_ms=$2; return 1; fi
+          new_primary_host=redis2; new_primary_port=6379; return 0
+        }
+        watched() {
+          local started=$fake_now_ms
+          failover_with_writes_paused "redis1" >/dev/null 2>&1
+          sed -n 2p "$waits_file" | { read -r until at; echo "until +$((until - started)) at +$((at - started))"; }
+          rm -f "$waits_file"
+        }
+        When call watched
+        # 5000 ms of pause, then 120 s and 15 s more
+        The output should eq "until +140000 at +5000"
       End
 
       It "does not fail over when the replica scan outlasts the pause"
@@ -602,6 +714,32 @@ master_host:redis-master"
         The stdout should not include "failover"
         The stdout should include "cmd redis1: CLIENT UNPAUSE"
         The stderr should include "did not catch up within 5000 ms"
+      End
+
+      # 30 s only bounds the pause: it ends once the old primary is demoted,
+      # so a normal switchover pauses writes no longer than with 5 s.
+      It "ends a 30 s pause as soon as the old primary is demoted"
+        failover_started=""
+        get_sentinel_down_after_ms() { echo 30000; }
+        sentinel_may_be_failing_over() { return 0; }
+        # sentinel reports the new primary 2 s after the failover was asked for
+        execute_sentinel_failover() { failover_started=$fake_now_ms; echo "failover"; return 0; }
+        get_sentinel_master_addr() {
+          if [ -n "$failover_started" ] && [ "$fake_now_ms" -ge $((failover_started + 2000)) ]; then echo "redis2 6379"; else echo "redis1 6379"; fi
+        }
+        execute_sub_command() {
+          case "$4" in
+            "CLIENT PAUSE"*) paused_at=$fake_now_ms ;;
+            "CLIENT UNPAUSE") echo "unpaused after $((fake_now_ms - paused_at)) ms" ;;
+          esac
+          echo "cmd $1: $4"
+          return 0
+        }
+        When call failover_with_writes_paused "redis1"
+        The status should be success
+        The line 1 of stdout should eq "cmd redis1: CLIENT PAUSE 30000 WRITE"
+        The stdout should match pattern "*unpaused after 2??? ms*"
+        The stderr should not include "has not switched"
       End
 
       It "pauses writes for the down-after-milliseconds sentinel has"
@@ -1194,7 +1332,8 @@ master_host:redis-master"
         holds_lock_too_long() {
           ( exec 8>"$switchover_lock_file"; flock 8; : > "$switchover_lock_file.held"; sleep 3 ) &
           until [ -f "$switchover_lock_file.held" ]; do sleep 0.05; done
-          switchover_lock_wait_seconds=1
+          # lock_switchover sizes the wait itself, from sentinel
+          switchover_lock_wait_for() { echo 1; }
           lock_switchover
         }
         no_flock() { ! command -v flock >/dev/null 2>&1; }
@@ -1202,6 +1341,16 @@ master_host:redis-master"
         When call holds_lock_too_long
         The status should be failure
         The stderr should include "still holds"
+      End
+
+      It "sizes the wait from the down-after-milliseconds and failover-timeout sentinel has"
+        get_sentinel_down_after_ms() { echo 120000; }
+        get_sentinel_failover_timeout_ms() { echo 300000; }
+        sized() { lock_switchover >/dev/null 2>&1; echo "$switchover_lock_wait_seconds"; }
+        no_flock() { ! command -v flock >/dev/null 2>&1; }
+        Skip if "flock is not installed" no_flock
+        When call sized
+        The output should eq "955"
       End
 
       It "goes on without waiting when flock is not installed"

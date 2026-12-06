@@ -42,6 +42,28 @@ spec:
               fdb_assert_role "$NAMESPACE" "$primary" master
               fdb_assert_role "$NAMESPACE" "$secondaries" slave
 
+    - name: every sentinel monitors the primary with the settings the Cluster sets
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+
+              # componentSpecs[].env reaches the postProvision action, which
+              # registers the primary with every sentinel.
+              # all three, so that a selector that finds none cannot pass
+              sentinels="$(fdb_pods "$NAMESPACE" fdb-repl falkordb-sent)"
+              count="$(printf '%s\n' "$sentinels" | grep -c . || true)"
+              if [ "$count" -ne 3 ]; then
+                fdb_fail "expected 3 sentinels, found $count: $sentinels"
+                exit 1
+              fi
+              for pod in $sentinels; do
+                fdb_retry "$pod to have the configured quorum 3" fdb_assert_sentinel_setting "$NAMESPACE" "$pod" fdb-repl-falkordb quorum 3
+                fdb_retry "$pod to have the configured down-after-milliseconds 20000" fdb_assert_sentinel_setting "$NAMESPACE" "$pod" fdb-repl-falkordb down-after-milliseconds 20000
+                fdb_retry "$pod to have the configured failover-timeout 90000" fdb_assert_sentinel_setting "$NAMESPACE" "$pod" fdb-repl-falkordb failover-timeout 90000
+                fdb_retry "$pod to have the configured parallel-syncs 2" fdb_assert_sentinel_setting "$NAMESPACE" "$pod" fdb-repl-falkordb parallel-syncs 2
+              done
+
     - name: replication is live and data reaches the replica
       try:
         - script:
