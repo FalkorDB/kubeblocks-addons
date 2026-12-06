@@ -1675,10 +1675,13 @@ that restarts is fenced again, and the cluster stops taking writes if that
 pod is the primary. Once it is gone, each pod that restarts asks the others
 and follows the one that runs as master, with or without Sentinels.
 
-Without Sentinels, or when none knows the primary, a pod that restarts while
-no other pod answers goes by the role it last ran in, which the role probe
-keeps in `/data/.kb_last_role`. The primary takes its role back. A replica waits about a minute for another pod
-to answer, then exits and is restarted, rather than following ordinal 0,
+Without Sentinels, or when every Sentinel answers and none knows the
+primary, a pod that restarts while no other pod answers goes by the role it
+last ran in, which the role probe keeps in `/data/.kb_last_role`. A Sentinel
+that doesn't answer, or rejects the password, makes the start exit instead.
+The primary takes its role back. In a component with more than one pod, a
+replica waits about a minute for another pod to answer, then exits and is
+restarted, rather than following ordinal 0,
 which may hold older data and would take the role once it starts. A pod with
 no record of its own, such as one last started by an older release of this
 addon, follows ordinal 0 as before.

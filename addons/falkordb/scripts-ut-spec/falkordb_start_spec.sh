@@ -1179,9 +1179,19 @@ Describe "FalkorDB Start Bash Script Tests"
             The variable primary should eq "redis-0.redis-headless.default"
           End
 
-          It "ignores a record it can't read"
+          It "ignores a record with a role it doesn't know"
             Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
             echo "primary-ish redis-1" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-0.redis-headless.default"
+          End
+
+          It "takes the default when there is no record"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            rm -f "$last_role_file"
             get_peer_replication_role() { :; }
             When call init_or_get_primary_from_redis_sentinel
             The status should be success

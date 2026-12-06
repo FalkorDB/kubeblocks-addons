@@ -78,7 +78,9 @@ if [ "${MODE}" == "cluster" ]; then
 else
   # NOTE: if files changed during taring, the exit code will be 1 when it ends.
   # and will archive the aof file together.
-  tar -cvf - ./ | datasafed push -z zstd-fastest - "${DP_BACKUP_NAME}.tar.zst"
+  # The role record names this pod; restored to every pod it would mislead
+  # the start script (see falkordb-start.sh, read_last_role).
+  tar -cvf - --exclude=./.kb_last_role --exclude=./.kb_last_role.tmp ./ | datasafed push -z zstd-fastest - "${DP_BACKUP_NAME}.tar.zst"
   save_sentinel_acl
 fi
 echo "INFO: save data file successfully"
