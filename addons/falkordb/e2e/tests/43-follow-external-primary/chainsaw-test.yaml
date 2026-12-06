@@ -26,6 +26,12 @@ spec:
     Sentinels forget the follower's pods, the falkordb-promote operation then
     makes the fenced cluster's role holder a writable primary that its own
     Sentinels monitor, and taking REPLICATION_MODE away keeps it one.
+
+    Last, the source is deleted, the way a lost region would take it, and the
+    follower without Sentinels is fenced and promoted with nothing left to
+    follow. It has no Sentinel to settle the primary, so taking
+    REPLICATION_MODE away checks that its pods agree on the promoted one
+    themselves as they restart.
   steps:
     - name: create the source cluster
       try:
@@ -295,11 +301,7 @@ spec:
         - podLogs:
             selector: app.kubernetes.io/instance=fdb-fol-nosent
             tail: 100
-      finally:
-        # Only this step needs it; the rest of the test leaves it out.
-        - script:
-            content: |
-              kubectl delete cluster -n "$NAMESPACE" fdb-fol-nosent --ignore-not-found --wait=true --timeout=5m
+        # It stays: the last step promotes it once the source is gone.
 
     - name: the follower keeps up when the source fails over
       try:
@@ -507,3 +509,111 @@ spec:
         - podLogs:
             selector: app.kubernetes.io/instance=fdb-fol
             tail: 200
+
+    - name: a follower without sentinels is promoted after its source is gone
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              # The source goes the way a lost region would take it: nothing
+              # fences it, and its name stops resolving.
+              kubectl delete cluster -n "$NAMESPACE" fdb-src --wait=true --timeout=5m
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol-nosent falkordb); do
+                fdb_assert_role "$NAMESPACE" "$pod" slave
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
+                reply="$(fdb_cli "$NAMESPACE" "$pod" SET e2e-orphan-write x | tr -d '\r')"
+                case "$reply" in
+                  READONLY*) fdb_log "$pod refused a write with its source gone" ;;
+                  *) fdb_fail "$pod answered a write with '$reply' with its source gone"; exit 1 ;;
+                esac
+              done
+
+              # Fencing drops the REPLICATION_SOURCE_* variables, and with them
+              # the reference to the deleted source's Secret.
+              kubectl patch cluster -n "$NAMESPACE" fdb-fol-nosent --type=json -p \
+                '[{"op":"replace","path":"/spec/componentSpecs/0/env","value":[{"name":"REPLICATION_MODE","value":"fenced"}]}]'
+              fenced() {
+                local master_host
+                master_host="$(fdb_cli "$NAMESPACE" "$1" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                [ "$master_host" = fenced.invalid ]
+              }
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol-nosent falkordb); do
+                fdb_retry "$pod to restart fenced" fenced "$pod" || exit 1
+              done
+              kubectl wait cluster -n "$NAMESPACE" fdb-fol-nosent \
+                --for=jsonpath='{.status.phase}'=Running --timeout=10m
+
+              kubectl apply -n "$NAMESPACE" -f - <<'EOF'
+              apiVersion: operations.kubeblocks.io/v1alpha1
+              kind: OpsRequest
+              metadata:
+                name: fdb-fol-nosent-promote
+              spec:
+                clusterName: fdb-fol-nosent
+                type: Custom
+                custom:
+                  opsDefinitionName: falkordb-promote
+                  components:
+                    - componentName: falkordb
+              EOF
+              fdb_wait_ops_phase "$NAMESPACE" fdb-fol-nosent-promote Succeed || exit 1
+              primary=fdb-fol-nosent-falkordb-0
+              fdb_assert_role "$NAMESPACE" "$primary" master
+              follows_primary() {
+                local master_host
+                master_host="$(fdb_cli "$NAMESPACE" "$1" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')"
+                case "$master_host" in "$primary".*) ;; *) return 1 ;; esac
+                fdb_assert_replication_up "$NAMESPACE" "$1"
+              }
+              check() {
+                local key="$1" pod
+                for pod in $(fdb_pods "$NAMESPACE" fdb-fol-nosent falkordb); do
+                  if [ "$pod" != "$primary" ]; then
+                    fdb_retry "$pod to replicate from $primary" follows_primary "$pod" || return 1
+                  fi
+                  fdb_retry "the writes on $pod" fdb_verify_keys "$NAMESPACE" "$pod" "$key" 20 || return 1
+                  fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || return 1
+                done
+              }
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-nosent-promoted 20
+              check e2e-nosent-promoted || exit 1
+
+              # Without Sentinels the pods settle the primary among themselves
+              # as they restart: whichever restarts first, they must keep the
+              # promoted one.
+              kubectl patch cluster -n "$NAMESPACE" fdb-fol-nosent --type=json -p \
+                '[{"op":"replace","path":"/spec/componentSpecs/0/env","value":[]}]'
+              restarted() {
+                [ -z "$(kubectl exec -n "$NAMESPACE" "$1" -c "$FDB_CONTAINER" -- \
+                  sh -c 'printf %s "${REPLICATION_MODE:-}"' 2>/dev/null)" ] &&
+                  [ "$(fdb_config_get "$NAMESPACE" "$1" replica-priority)" = 100 ]
+              }
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol-nosent falkordb); do
+                fdb_retry "$pod to restart without REPLICATION_MODE" restarted "$pod" || exit 1
+              done
+              kubectl wait cluster -n "$NAMESPACE" fdb-fol-nosent \
+                --for=jsonpath='{.status.phase}'=Running --timeout=10m
+              fdb_retry "one primary and one secondary" \
+                fdb_assert_role_counts "$NAMESPACE" fdb-fol-nosent falkordb 1 1 || exit 1
+              fdb_assert_role "$NAMESPACE" "$primary" master
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-nosent-after 20
+              check e2e-nosent-after || exit 1
+              for pod in $(fdb_pods "$NAMESPACE" fdb-fol-nosent falkordb); do
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-nosent-promoted 20 || exit 1
+              done
+      catch:
+        - events: {}
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              kubectl get opsrequest -n "$NAMESPACE" fdb-fol-nosent-promote -o yaml || true
+              fdb_custom_ops_logs "$NAMESPACE"
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-fol-nosent
+            tail: 200
+      finally:
+        - script:
+            content: |
+              kubectl delete cluster -n "$NAMESPACE" fdb-fol-nosent --ignore-not-found --wait=true --timeout=5m
