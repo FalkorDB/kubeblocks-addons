@@ -169,6 +169,38 @@ Describe "falkordb-promote.sh"
     The result of function calls should not include "REPLICAOF"
   End
 
+  It "refuses while the pod to promote still replicates from the source, link down or not"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    echo "east-primary.example.com 6379" > "$STATE/$P0.master"
+    When call promote
+    The status should be failure
+    The stderr should include "$P0 still replicates from east-primary.example.com"
+    The result of function calls should not include "REPLICAOF"
+  End
+
+  It "refuses while another pod still names the source, even with its link down"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    echo "east-primary.example.com 6379" > "$STATE/$P1.master"
+    When call promote
+    The status should be failure
+    The stderr should include "$P1 still replicates from east-primary.example.com"
+    The result of function calls should not include "REPLICAOF"
+  End
+
+  It "fails, changing nothing, on a replication reply without an offset"
+    pod "$P0" slave 500
+    pod "$P1" slave ""
+    pod "$P2" slave 500
+    When call promote
+    The status should be failure
+    The stderr should include "$P1 answered INFO replication only in part"
+    The result of function calls should not include "REPLICAOF"
+  End
+
   It "catches up from a pod that is ahead before it promotes"
     pod "$P0" slave 400
     pod "$P1" slave 450

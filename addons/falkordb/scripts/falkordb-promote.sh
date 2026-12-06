@@ -136,11 +136,12 @@ promote_cli_ok() {
 # A pod that answers with an error, such as NOAUTH or LOADING, may well be a
 # master: the promotion fails rather than leave it out.
 read_pod_states() {
-  declare -gA pod_role pod_offset pod_master pod_link
+  declare -gA pod_role pod_offset pod_master
   unreachable_pods=""
-  local fqdn info role first
+  local fqdn info role first status
   for fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
-    info=$(promote_cli "$fqdn" INFO replication) || true
+    status=0
+    info=$(promote_cli "$fqdn" INFO replication) || status=$?
     role=$(info_field "$info" role)
     if is_empty "$role"; then
       first=$(printf '%s\n' "$info" | tr -d '\r' | head -n 1)
@@ -154,15 +155,21 @@ read_pod_states() {
       unreachable_pods="${unreachable_pods:+$unreachable_pods }$fqdn"
       continue
     fi
-    pod_role[$fqdn]="$role"
-    pod_offset[$fqdn]=$(info_field "$info" master_repl_offset)
-    local master_host master_port
+    local master_host master_port offset
+    offset=$(info_field "$info" master_repl_offset)
     master_host=$(info_field "$info" master_host)
     master_port=$(info_field "$info" master_port)
-    if [ "$role" = slave ] && [ -n "$master_host" ] && [ -n "$master_port" ]; then
+    # A reply cut short could hide the offset that says this pod is ahead.
+    if [ "$status" -ne 0 ] || [[ ! "$offset" =~ ^[0-9]+$ ]] || { [ "$role" != master ] && [ "$role" != slave ]; } ||
+      { [ "$role" = slave ] && { [ -z "$master_host" ] || [ -z "$master_port" ]; }; }; then
+      echo "Error: $fqdn answered INFO replication only in part (exit $status, role ${role}, offset ${offset:-none}); run the promotion again." >&2
+      return 1
+    fi
+    pod_role[$fqdn]="$role"
+    pod_offset[$fqdn]="$offset"
+    if [ "$role" = slave ]; then
       pod_master[$fqdn]="$master_host $master_port"
     fi
-    pod_link[$fqdn]=$(info_field "$info" master_link_status)
     echo "pod $fqdn: role $role, offset ${pod_offset[$fqdn]:-unknown}"
   done
 }
@@ -252,15 +259,16 @@ promote() {
   fi
   read -r primary_host primary_port <<< "$addr"
 
-  # A pod still linked to a primary other than this one hasn't restarted
+  # A replica of anything but fenced.invalid or this pod hasn't restarted
   # fenced yet: it still replicates from the source, and authenticates with
-  # the source's account, which this pod would reject once it is pointed here.
+  # the source's account, which this pod would reject once it is pointed
+  # here. This pod itself must be fenced, or already a master.
   local master_host
   for fqdn in "${!pod_role[@]}"; do
-    [ "$fqdn" = "$target_fqdn" ] && continue
-    [ "${pod_role[$fqdn]}" = slave ] && [ "${pod_link[$fqdn]:-}" = up ] || continue
+    [ "${pod_role[$fqdn]}" = slave ] || continue
     master_host="${pod_master[$fqdn]%% *}"
-    if [ "$master_host" != fenced.invalid ] && [ "$master_host" != "$primary_host" ] && [ "$master_host" != "$target_fqdn" ]; then
+    [ "$master_host" = fenced.invalid ] && continue
+    if [ "$fqdn" = "$target_fqdn" ] || { [ "$master_host" != "$primary_host" ] && [ "$master_host" != "$target_fqdn" ]; }; then
       echo "Error: $fqdn still replicates from $master_host; wait until every pod has restarted fenced, then run the promotion again." >&2
       return 1
     fi
