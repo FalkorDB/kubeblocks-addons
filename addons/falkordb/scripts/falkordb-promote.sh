@@ -235,6 +235,16 @@ promote() {
     fi
   done
 
+  # Worked out before anything changes: the register script's parser exits on
+  # an advertised port it can't map, which in a subshell only fails this.
+  local addr
+  # What the parser says goes to stdout, through fd 3, as before.
+  if ! { addr=$(resolve_primary_addr >&3 && printf '%s %s' "$primary_host" "$primary_port"); } 3>&1 || is_empty "$addr"; then
+    echo "Error: can't work out the address $target_fqdn is replicated from and registered at; nothing was changed." >&2
+    return 1
+  fi
+  read -r primary_host primary_port <<< "$addr"
+
   # A cluster without a password keeps REPLICAOF away from the default user
   # while REPLICATION_MODE is set (see build_redis_default_accounts), and a
   # Sentinel connects as that user: the grant is taken back if anything after
@@ -349,7 +359,6 @@ promote_target() {
     echo "$target_fqdn already runs as master."
   fi
 
-  resolve_primary_addr
   for fqdn in "${!pod_role[@]}"; do
     # Recorded only when this run changes it, with what it was, so a run
     # after one that succeeded doesn't put a working cluster back to 0.

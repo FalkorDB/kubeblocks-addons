@@ -142,6 +142,20 @@ Describe "falkordb-promote.sh"
     The result of function calls should not include "ACL SETUSER"
   End
 
+  It "changes nothing when it can't work out the promoted pod's address"
+    pod "$P0" slave 500
+    pod "$P1" slave 400
+    pod "$P2" slave 500
+    # the register script's parser exits on a port mapping it can't read
+    parse_redis_primary_announce_addr() { echo "Error: No matching svcName and port found"; exit 1; }
+    When call promote
+    The status should be failure
+    The stderr should include "nothing was changed"
+    The contents of file "$STATE/$P0.role" should eq "slave"
+    The result of function calls should not include "REPLICAOF"
+    The result of function calls should not include "ACL SETUSER"
+  End
+
   It "catches up from a pod that is ahead before it promotes"
     pod "$P0" slave 400
     pod "$P1" slave 450
