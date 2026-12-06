@@ -1622,9 +1622,9 @@ the build. A primary is failed over once it has been silent for 30 s in all,
 counting any time it was busy before a restart as well as the restart itself.
 A restart took about 12 s in the e2e tests, so a primary that restarts while
 it is answering is back in time; one that is silent for longer than 30 s, for
-whatever reason, is failed over. A primary that is really gone is failed over about 30 s after it went. A build that holds
-the server thread for longer than the timeout still gets its primary failed
-over.
+whatever reason, is failed over. A primary that is really gone is failed over
+about 30 s after it went. A build that holds the server thread for longer than
+the timeout still gets its primary failed over.
 
 The pod's readiness probe allows the same time: a PING that takes several
 seconds does not make the pod not ready, and about 30 s without an answer does.
