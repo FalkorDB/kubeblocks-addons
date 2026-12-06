@@ -1736,6 +1736,9 @@ It runs on the pod that holds the `primary` role and:
    role is unknown; when this pod was promoted by hand behind another pod; or
    when a pod still replicates from the source, because it hasn't restarted
    fenced yet and would log in to the promoted pod with the source's account;
+   or while a Sentinel other than this cluster's own is logged in to a pod
+   (`CLIENT LIST` shows it as `name=sentinel-…`), most likely the source's,
+   which would turn the promoted pod back into a replica;
 2. reads every pod's replication offset. If another pod received more of the
    old source's stream, this pod replicates from it until it has caught up;
 3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets

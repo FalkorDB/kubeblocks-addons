@@ -219,6 +219,41 @@ catch_up() {
   done
 }
 
+# Fails while a Sentinel holds an authenticated connection to any pod that
+# answers. A fenced pod's own Sentinels forgot it when it started, so such a
+# connection is the old source's: it knows these pods as its replicas, and
+# would turn the promoted one back into one. This cluster's own Sentinels are
+# left out by address: they monitor these pods again once a promotion has
+# succeeded. A Sentinel names its connections sentinel-<id>-cmd and
+# sentinel-<id>-pubsub once it has logged in; one that can't log in can't
+# change a pod's role either.
+check_no_sentinel_clients() {
+  local fqdn clients sentinels own="" sentinel addr
+  for sentinel in $(split "${SENTINEL_POD_FQDN_LIST:-}" ","); do
+    own="$own $(getent hosts "$sentinel" | awk '{print $1}' | tr '\n' ' ')"
+  done
+  for fqdn in "${!pod_role[@]}"; do
+    clients=$(promote_cli "$fqdn" CLIENT LIST | tr -d '\r') || true
+    if is_error_reply "$clients"; then
+      echo "Error: $fqdn answered '${clients%%$'\n'*}' to CLIENT LIST, so the Sentinels connected to it are unknown; run the promotion again." >&2
+      return 1
+    fi
+    sentinels=""
+    for addr in $(printf '%s\n' "$clients" | grep -E '(^| )name=sentinel-[^ ]+' | grep -oE '(^| )addr=[^ ]+' | sed 's/^ *addr=//' | sort -u); do
+      # addr is ip:port, an IPv6 address within brackets or not.
+      sentinel="${addr%:*}"
+      sentinel="${sentinel#[}"
+      sentinel="${sentinel%]}"
+      [[ " $own " == *" $sentinel "* ]] || sentinels="$sentinels $addr"
+    done
+    sentinels="${sentinels# }"
+    if ! is_empty "$sentinels"; then
+      echo "Error: a Sentinel at $sentinels is connected to $fqdn, most likely the old source's, which would turn the promoted pod back into a replica. Fence the source, or run SENTINEL REMOVE on its Sentinels, then run the promotion again." >&2
+      return 1
+    fi
+  done
+}
+
 promote() {
   if [ "${REPLICATION_MODE:-}" != "fenced" ]; then
     echo "Error: REPLICATION_MODE is '${REPLICATION_MODE:-}': only a fenced cluster can be promoted. Fence it first." >&2
@@ -273,6 +308,7 @@ promote() {
       return 1
     fi
   done
+  check_no_sentinel_clients || return 1
 
   # A cluster without a password keeps REPLICAOF away from the default user
   # while REPLICATION_MODE is set (see build_redis_default_accounts), and a

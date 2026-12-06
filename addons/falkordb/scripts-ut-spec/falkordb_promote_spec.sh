@@ -81,6 +81,7 @@ Describe "falkordb-promote.sh"
         echo "$(cat "$STATE/$host.acl-$3") ${*:4}" > "$STATE/$host.acl-$3"
         echo OK
         ;;
+      "CLIENT LIST") cat "$STATE/$host.clients" 2>/dev/null || true ;;
       "CONFIG GET replica-priority") printf 'replica-priority\n%s\n' "$(cat "$STATE/$host.priority")" ;;
       "CONFIG SET replica-priority "*) echo "$4" > "$STATE/$host.priority"; echo OK ;;
       *) echo OK ;;
@@ -98,8 +99,17 @@ Describe "falkordb-promote.sh"
     case "$3" in "SENTINEL REMOVE"*) : > "$STATE/sent-$1" ;; esac
   }
   query_sentinel_master_addr() { cat "$STATE/sent-$1" 2>/dev/null || true; }
-  # P0 resolves to 10.0.0.10, any other name to nothing.
-  getent() { [ "$2" = "$P0" ] && echo "10.0.0.10       $P0"; return 0; }
+  # P0 resolves to 10.0.0.10, the sentinel s-0.sent to 10.0.0.20, any other
+  # name to nothing.
+  getent() {
+    case "$2" in
+      "$P0") echo "10.0.0.10       $P0" ;;
+      s-0.sent) echo "10.0.0.20       s-0.sent" ;;
+    esac
+    return 0
+  }
+  # client <fqdn> <name> <ip:port>: a connection CLIENT LIST shows on the pod.
+  client() { echo "id=7 addr=$3 laddr=10.0.0.11:6379 fd=9 name=$2 age=40 db=0 cmd=ping user=default" >> "$STATE/$1.clients"; }
 
   setup() {
     STATE=$(mktemp -d)
@@ -188,6 +198,47 @@ Describe "falkordb-promote.sh"
     When call promote
     The status should be failure
     The stderr should include "$P1 still replicates from east-primary.example.com"
+    The result of function calls should not include "REPLICAOF"
+  End
+
+  It "refuses while a Sentinel that isn't this cluster's is connected to a pod"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    client "$P1" "" 10.1.0.5:40000
+    client "$P1" sentinel-1a2b3c4d-cmd 10.9.0.7:41234
+    client "$P1" sentinel-1a2b3c4d-pubsub 10.9.0.7:41235
+    When call promote
+    The status should be failure
+    The stderr should include "a Sentinel at 10.9.0.7:41234 10.9.0.7:41235 is connected to $P1"
+    The stderr should include "Fence the source"
+    The contents of file "$STATE/$P0.role" should eq "slave"
+    The result of function calls should not include "REPLICAOF"
+    The result of function calls should not include "ACL SETUSER"
+  End
+
+  It "leaves out this cluster's own Sentinels and connections that never logged in"
+    SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+    SENTINEL_POD_FQDN_LIST="s-0.sent"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    client "$P1" sentinel-5e6f7a8b-cmd 10.0.0.20:41234
+    client "$P2" "" 10.9.0.7:41234
+    When call promote
+    The status should be success
+    The stdout should include "promoted"
+    The contents of file "$STATE/$P0.role" should eq "master"
+  End
+
+  It "fails, changing nothing, when a pod won't list its clients"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    echo "NOPERM User default has no permissions to run the 'client|list' command" > "$STATE/$P2.clients"
+    When call promote
+    The status should be failure
+    The stderr should include "$P2 answered 'NOPERM"
     The result of function calls should not include "REPLICAOF"
   End
 
