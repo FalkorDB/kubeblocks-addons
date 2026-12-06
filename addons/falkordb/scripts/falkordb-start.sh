@@ -28,6 +28,12 @@ redis_extra_conf="/etc/conf/extra/redis.conf"
 redis_acl_file="/data/users.acl"
 redis_acl_file_bak="/data/users.acl.bak"
 redis_data_dir="/data"
+# The role this pod's server last ran in, written by falkordb-role-probe.sh.
+last_role_file="/data/.kb_last_role"
+# How long a pod that last ran as a replica waits for another pod to answer,
+# when none does, before it gives up and leaves the start to a restart.
+last_role_wait_rounds=12
+last_role_wait_delay_second=5
 retry_times=3
 retry_delay_second=2
 # The start waits for a sentinel failing this pod over (see build_replicaof_config)
@@ -613,50 +619,99 @@ init_or_get_primary_from_redis_sentinel() {
 # Picks the primary from what the other pods report, for a pod with persisted
 # data that nothing else can tell its primary: no sentinel monitors the
 # component, or it has no sentinel. Follows a live master; takes the role back
-# when the replicas still follow this pod; takes the default only when no pod
-# says anything; and exits when the pods leave no safe choice.
+# when the replicas still follow this pod; and exits when the pods leave no
+# safe choice. When no other pod answers, it goes by the role this pod last
+# ran in: a primary takes the role back, a replica waits for another pod to
+# answer, and a pod with no record takes the default.
 pick_primary_from_peers() {
-  if ! find_live_primary_among_peers; then
-    echo "Error: cannot tell which pod is the live primary ($live_primary_error); refusing to pick a primary. Exiting."
-    exit 1
-  fi
-  if ! is_empty "$live_primary_fqdn"; then
-    echo "follow the live primary $live_primary_fqdn reported by the pod itself."
-    primary="$live_primary_fqdn"
-    primary_port="$service_port"
-    return
-  fi
-  # Replicas that disagree on their primary (a failover that only partly
-  # propagated) leave no safe choice: the other pod may hold newer writes.
-  if ! is_empty "$peers_follow_current_pod" && ! is_empty "$peers_follow_other_pod"; then
-    echo "Error: no other pod is running as primary, $peers_follow_current_pod replicate from this pod but $peers_follow_other_pod from another; refusing to pick a primary. Exiting."
-    exit 1
-  fi
-  # The replicas still point at the primary that went away. When that is
-  # this pod (a restart during a rolling update), it takes the role back:
-  # following the default instead would make it a replica of one of its own
-  # replicas, and neither would ever serve as primary.
-  if ! is_empty "$peers_follow_current_pod"; then
-    current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
-    if is_empty "$current_pod_fqdn"; then
-      echo "Error: Failed to get current pod: $CURRENT_POD_NAME fqdn from redis pod fqdn list: $REDIS_POD_FQDN_LIST. Exiting."
+  local round=0 last_role
+  while true; do
+    if ! find_live_primary_among_peers; then
+      echo "Error: cannot tell which pod is the live primary ($live_primary_error); refusing to pick a primary. Exiting."
       exit 1
     fi
-    echo "no other pod is running as primary and $peers_follow_current_pod replicate from this pod, take the primary role back."
-    primary="$current_pod_fqdn"
-    primary_port="$service_port"
+    if ! is_empty "$live_primary_fqdn"; then
+      echo "follow the live primary $live_primary_fqdn reported by the pod itself."
+      primary="$live_primary_fqdn"
+      primary_port="$service_port"
+      return
+    fi
+    # Replicas that disagree on their primary (a failover that only partly
+    # propagated) leave no safe choice: the other pod may hold newer writes.
+    if ! is_empty "$peers_follow_current_pod" && ! is_empty "$peers_follow_other_pod"; then
+      echo "Error: no other pod is running as primary, $peers_follow_current_pod replicate from this pod but $peers_follow_other_pod from another; refusing to pick a primary. Exiting."
+      exit 1
+    fi
+    # The replicas still point at the primary that went away. When that is
+    # this pod (a restart during a rolling update), it takes the role back:
+    # following the default instead would make it a replica of one of its own
+    # replicas, and neither would ever serve as primary.
+    if ! is_empty "$peers_follow_current_pod"; then
+      echo "no other pod is running as primary and $peers_follow_current_pod replicate from this pod, take the primary role back."
+      take_primary_role_back
+      return
+    fi
+    # They point at another pod that is not up as primary yet. Taking the
+    # default now could promote a replica that missed the latest writes; that
+    # pod takes the role back when it restarts.
+    if ! is_empty "$peers_follow_other_pod"; then
+      echo "Error: no other pod is running as primary and $peers_follow_other_pod replicate from a pod that is not; waiting for it rather than picking the default primary. Exiting."
+      exit 1
+    fi
+    # No other pod answers. The default pod may hold older data than the
+    # primary (a pod promoted while REPLICATION_MODE was set, or by hand), and
+    # it takes the role once it starts if this pod follows it.
+    last_role=$(read_last_role)
+    if equals "$last_role" "master"; then
+      echo "no other pod answers and this pod last ran as primary, take the primary role back."
+      take_primary_role_back
+      return
+    fi
+    if equals "$last_role" "slave" && has_other_pods; then
+      if [ "$round" -lt "$last_role_wait_rounds" ]; then
+        round=$((round + 1))
+        echo "no other pod answers and this pod last ran as a replica; waiting for the primary to answer (attempt $round/$last_role_wait_rounds)."
+        sleep_when_ut_mode_false "$last_role_wait_delay_second"
+        continue
+      fi
+      echo "Error: no other pod answers and this pod last ran as a replica; refusing to pick the default primary, which may hold older data. Exiting."
+      exit 1
+    fi
+    echo "no other pod is running as primary, use default primary node."
+    get_default_initialize_primary_node
     return
-  fi
-  # They point at another pod that is not up as primary yet. Taking the
-  # default now could promote a replica that missed the latest writes; that
-  # pod takes the role back when it restarts.
-  if ! is_empty "$peers_follow_other_pod"; then
-    echo "Error: no other pod is running as primary and $peers_follow_other_pod replicate from a pod that is not; waiting for it rather than picking the default primary. Exiting."
+  done
+}
+
+take_primary_role_back() {
+  current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
+  if is_empty "$current_pod_fqdn"; then
+    echo "Error: Failed to get current pod: $CURRENT_POD_NAME fqdn from redis pod fqdn list: $REDIS_POD_FQDN_LIST. Exiting."
     exit 1
   fi
-  echo "no other pod is running as primary, use default primary node."
-  get_default_initialize_primary_node
-  return
+  primary="$current_pod_fqdn"
+  primary_port="$service_port"
+}
+
+# Prints master or slave, the role falkordb-role-probe.sh last recorded for
+# this pod, or nothing when there is no record of this pod's own: a copy of
+# another pod's volume names that pod.
+read_last_role() {
+  local role pod
+  [ -r "$last_role_file" ] || return 0
+  read -r role pod < "$last_role_file" || true
+  case "$role" in
+    master|slave) equals "$pod" "$CURRENT_POD_NAME" && printf '%s' "$role" ;;
+  esac
+  return 0
+}
+
+has_other_pods() {
+  local peer_fqdn
+  for peer_fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
+    [[ "$peer_fqdn" == "$CURRENT_POD_NAME".* ]] || return 0
+  done
+  return 1
 }
 
 # Asks every other pod for its replication role. Returns 0 with live_primary_fqdn
@@ -789,6 +844,8 @@ redis_data_dir_has_persisted_data() {
       users.acl|users.acl.bak) ;;
       # marker written by build_announce_ip_and_port
       .fixed_pod_ip_enabled) ;;
+      # written by falkordb-role-probe.sh once the server runs
+      .kb_last_role|.kb_last_role.tmp) ;;
       # created by mkfs at the root of a fresh ext* volume
       lost+found) ;;
       *)

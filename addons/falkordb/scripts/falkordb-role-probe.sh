@@ -20,9 +20,17 @@
 # whole stays inside its 3 second timeout.
 ROLE_PROBE_PING_TIMEOUT="${ROLE_PROBE_PING_TIMEOUT:-2}"
 
-# Prints master when the FalkorDB at $1 runs as master, up when it answers
-# anything else, an error reply such as LOADING included, and down when it
-# doesn't answer.
+# The role this pod's server last ran in, master or slave, and the pod's name,
+# kept on the data volume. falkordb-start.sh reads it when no other pod answers
+# as it starts: a promoted pod then takes its role back rather than following
+# ordinal 0, which may hold older data and would take the role itself once it
+# starts. The name keeps a copy of the volume (a backup or a snapshot restored
+# to other pods) from passing for those pods' own record.
+LAST_ROLE_FILE="${LAST_ROLE_FILE:-/data/.kb_last_role}"
+
+# Prints master when the FalkorDB at $1 runs as master, slave when it runs as
+# a replica, up when it answers anything else, an error reply such as LOADING
+# included, and down when it doesn't answer.
 pod_state() {
   local host="$1" output status=0
   if [ -n "${REDIS_DEFAULT_PASSWORD:-}" ]; then
@@ -43,13 +51,27 @@ pod_state() {
   first="${first%$'\r'}"
   if [ "$status" -eq 124 ]; then
     printf '%s' down
-  elif [ "$first" = master ]; then
-    printf '%s' master
-  elif [ "$first" = slave ] || [[ "${first#(error) }" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
+  elif [ "$first" = master ] || [ "$first" = slave ]; then
+    printf '%s' "$first"
+  elif [[ "${first#(error) }" =~ ^[A-Z][A-Z_-]+( |$) ]]; then
     printf '%s' up
   else
     printf '%s' down
   fi
+}
+
+# Records "$1 $CURRENT_POD_NAME" in LAST_ROLE_FILE when $1 is master or slave
+# and the file holds something else. It never fails the probe: a volume that
+# can't be written only leaves the start script without the record.
+record_last_role() {
+  local role="$1" record recorded=""
+  case "$role" in master|slave) ;; *) return 0 ;; esac
+  [ -n "${CURRENT_POD_NAME:-}" ] && [ -d "${LAST_ROLE_FILE%/*}" ] || return 0
+  record="$role $CURRENT_POD_NAME"
+  recorded=$(cat "$LAST_ROLE_FILE" 2>/dev/null) || true
+  [ "$recorded" = "$record" ] && return 0
+  { printf '%s\n' "$record" > "$LAST_ROLE_FILE.tmp" && mv -f "$LAST_ROLE_FILE.tmp" "$LAST_ROLE_FILE"; } 2>/dev/null || true
+  return 0
 }
 
 external_replication_role() {
@@ -79,10 +101,11 @@ external_replication_role() {
     elif [ "$state" = master ]; then
       peer_master=true
       [ "$ordinal" -lt "$current_ordinal" ] && lower_master=true
-    elif [ "$state" = up ] && [ "$ordinal" -lt "$current_ordinal" ]; then
+    elif [ "$state" != down ] && [ "$ordinal" -lt "$current_ordinal" ]; then
       lower_up=true
     fi
   done <<< "$states"
+  record_last_role "$self_state"
 
   # A pod whose own server doesn't answer never holds the role, so the next
   # pod that answers takes it. When several pods run as master (two promoted
@@ -90,7 +113,7 @@ external_replication_role() {
   # the primary Service one endpoint.
   if [ "$self_state" = master ] && ! $lower_master; then
     printf '%s' primary
-  elif [ "$self_state" != up ] || $peer_master || $lower_up; then
+  elif [ "$self_state" = down ] || [ "$self_state" = master ] || $peer_master || $lower_up; then
     printf '%s' secondary
   else
     printf '%s' primary
@@ -111,6 +134,8 @@ probe_role() {
     export POD_FQDN="$announce_hostname"
   fi
 
+  # A short call, so dbctl keeps most of the probe's 3 seconds.
+  record_last_role "$(ROLE_PROBE_PING_TIMEOUT=1 pod_state 127.0.0.1)"
   exec /tools/dbctl redis getrole
 }
 

@@ -1152,6 +1152,100 @@ Describe "FalkorDB Start Bash Script Tests"
           The stdout should include "no other pod is running as primary, use default primary node."
           The variable primary should eq "redis-0.redis-headless.default"
         End
+
+        Context "and a recorded role"
+          setup_record() { last_role_file=$(mktemp); }
+          cleanup_record() { rm -f "$last_role_file"; }
+          Before "setup_record"
+          After "cleanup_record"
+
+          It "takes the role back when no other pod answers and this pod last ran as primary"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "master redis-1" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "no other pod answers and this pod last ran as primary, take the primary role back."
+            The variable primary should eq "redis-1.redis-headless.default"
+          End
+
+          It "ignores a record that names another pod, such as one copied from its volume"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "master redis-0" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-0.redis-headless.default"
+          End
+
+          It "ignores a record it can't read"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "primary-ish redis-1" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-0.redis-headless.default"
+          End
+
+          It "still follows a live master over the record"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "master redis-1" > "$last_role_file"
+            get_peer_replication_role() {
+              case "$1" in
+                redis-2.*) echo "master" ;;
+                *) ;;
+              esac
+            }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "follow the live primary redis-2.redis-headless.default"
+            The variable primary should eq "redis-2.redis-headless.default"
+          End
+
+          It "waits for another pod when this pod last ran as a replica, and follows the master that answers"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "slave redis-1" > "$last_role_file"
+            rounds=$(mktemp)
+            get_peer_replication_role() {
+              # redis-2 answers from the second round on
+              case "$1" in
+                redis-2.*) [ "$(wc -l < "$rounds")" -ge 2 ] && echo "master" ;;
+                redis-0.*) echo x >> "$rounds" ;;
+              esac
+            }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "waiting for the primary to answer (attempt 1/12)"
+            The stdout should not include "attempt 2/12"
+            The variable primary should eq "redis-2.redis-headless.default"
+            rm -f "$rounds"
+          End
+
+          It "refuses the default when this pod last ran as a replica and no other pod ever answers"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "slave redis-1" > "$last_role_file"
+            last_role_wait_rounds=2
+            get_peer_replication_role() { :; }
+            When run init_or_get_primary_from_redis_sentinel
+            The status should be failure
+            The stdout should include "attempt 2/2"
+            The stdout should include "Error: no other pod answers and this pod last ran as a replica; refusing to pick the default primary"
+          End
+
+          It "takes the default when this pod last ran as a replica but has no other pod"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "slave redis-1" > "$last_role_file"
+            REDIS_POD_FQDN_LIST="redis-1.redis-headless.default"
+            REDIS_POD_NAME_LIST="redis-1"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-1.redis-headless.default"
+          End
+        End
       End
     End
 

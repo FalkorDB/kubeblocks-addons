@@ -23,9 +23,33 @@ Describe "FalkorDB Role Probe Script Tests"
       done
       printf '%s' up
     }
-    setup_mode() { REPLICATION_MODE="fenced"; REDIS_POD_FQDN_LIST="$FQDNS"; STATES=""; }
+    setup_mode() { REPLICATION_MODE="fenced"; REDIS_POD_FQDN_LIST="$FQDNS"; STATES=""; LAST_ROLE_FILE="$(mktemp -d)/.kb_last_role"; }
+    cleanup_mode() { rm -rf "${LAST_ROLE_FILE%/*}"; unset STATES; }
     BeforeEach 'setup_mode'
-    AfterEach 'unset STATES'
+    AfterEach 'cleanup_mode'
+
+    It "treats replicas that answer as up"
+      CURRENT_POD_NAME="graph-falkordb-1"
+      STATES="graph-falkordb-0=slave,graph-falkordb-1=slave,graph-falkordb-2=slave"
+      When call probe_role
+      The stdout should eq "secondary"
+      The contents of file "$LAST_ROLE_FILE" should eq "slave graph-falkordb-1"
+    End
+
+    It "records a promoted pod as master"
+      CURRENT_POD_NAME="graph-falkordb-1"
+      STATES="graph-falkordb-0=slave,graph-falkordb-1=master,graph-falkordb-2=slave"
+      When call probe_role
+      The stdout should eq "primary"
+      The contents of file "$LAST_ROLE_FILE" should eq "master graph-falkordb-1"
+    End
+
+    It "gives ordinal 0 the role when it answers as a replica"
+      CURRENT_POD_NAME="graph-falkordb-0"
+      STATES="graph-falkordb-0=slave"
+      When call probe_role
+      The stdout should eq "primary"
+    End
 
     It "gives the primary role to ordinal 0 when every pod is a replica"
       CURRENT_POD_NAME="graph-falkordb-0"
@@ -127,10 +151,10 @@ Describe "FalkorDB Role Probe Script Tests"
       The stdout should eq "master"
     End
 
-    It "reads a replica as up"
+    It "reads a replica"
       redis_reply() { printf 'slave\nfenced.invalid\n6379\nconnect\n-1\n'; }
       When call pod_state graph-falkordb-0.h
-      The stdout should eq "up"
+      The stdout should eq "slave"
     End
 
     It "takes an error reply, such as LOADING, as up"
@@ -180,7 +204,7 @@ Describe "FalkorDB Role Probe Script Tests"
       CALL=$(mktemp)
       redis_reply() { echo "$* auth=${REDISCLI_AUTH:-}" > "$CALL"; echo slave; }
       When call pod_state graph-falkordb-0.h
-      The stdout should eq "up"
+      The stdout should eq "slave"
       The contents of file "$CALL" should eq "redis-cli -h graph-falkordb-0.h -p 6379 ROLE auth=s3cret"
     End
 
@@ -189,19 +213,73 @@ Describe "FalkorDB Role Probe Script Tests"
       export REDISCLI_AUTH="inherited"
       redis_reply() { echo "auth=${REDISCLI_AUTH:-}" > "$CALL"; echo slave; }
       When call pod_state graph-falkordb-0.h
-      The stdout should eq "up"
+      The stdout should eq "slave"
       The contents of file "$CALL" should eq "auth="
     End
   End
 
   Describe "probe_role() without REPLICATION_MODE"
+    setup_record() { LAST_ROLE_FILE="$(mktemp -d)/.kb_last_role"; }
+    cleanup_record() { rm -rf "${LAST_ROLE_FILE%/*}"; }
+    BeforeEach 'setup_record'
+    AfterEach 'cleanup_record'
+
     It "asks dbctl, with the announced hostname as this pod's name"
       ANNOUNCE_HOSTNAME_OVERRIDE='$(POD_NAME).east.example.com'
       CURRENT_POD_NAME="graph-falkordb-0"
+      pod_state() { printf '%s' down; }
       # exec replaces the shell, so run it in one and print what dbctl would get
       exec() { echo "$* KB_POD_FQDN=$KB_POD_FQDN"; }
       When call probe_role
       The stdout should eq "/tools/dbctl redis getrole KB_POD_FQDN=graph-falkordb-0.east.example.com"
+    End
+
+    It "records the role its own server runs in before asking dbctl"
+      CURRENT_POD_NAME="graph-falkordb-1"
+      pod_state() { [ "$1" = 127.0.0.1 ] && [ "$ROLE_PROBE_PING_TIMEOUT" = 1 ] && printf '%s' master; }
+      exec() { echo "$*"; }
+      When call probe_role
+      The stdout should eq "/tools/dbctl redis getrole"
+      The contents of file "$LAST_ROLE_FILE" should eq "master graph-falkordb-1"
+    End
+  End
+
+  Describe "record_last_role()"
+    setup_record() { LAST_ROLE_FILE="$(mktemp -d)/.kb_last_role"; CURRENT_POD_NAME="graph-falkordb-1"; }
+    cleanup_record() { rm -rf "${LAST_ROLE_FILE%/*}"; }
+    BeforeEach 'setup_record'
+    AfterEach 'cleanup_record'
+
+    It "records a replica with the pod's name"
+      When call record_last_role slave
+      The status should be success
+      The contents of file "$LAST_ROLE_FILE" should eq "slave graph-falkordb-1"
+    End
+
+    It "replaces an older record"
+      echo "slave graph-falkordb-1" > "$LAST_ROLE_FILE"
+      When call record_last_role master
+      The contents of file "$LAST_ROLE_FILE" should eq "master graph-falkordb-1"
+    End
+
+    It "leaves the record when the server doesn't say its role"
+      echo "master graph-falkordb-1" > "$LAST_ROLE_FILE"
+      When call record_last_role down
+      The status should be success
+      The contents of file "$LAST_ROLE_FILE" should eq "master graph-falkordb-1"
+    End
+
+    It "records nothing without the pod's name"
+      unset CURRENT_POD_NAME
+      When call record_last_role master
+      The status should be success
+      The path "$LAST_ROLE_FILE" should not be exist
+    End
+
+    It "never fails the probe when the volume can't be written"
+      LAST_ROLE_FILE="/nonexistent-dir/.kb_last_role"
+      When call record_last_role master
+      The status should be success
     End
   End
 End
