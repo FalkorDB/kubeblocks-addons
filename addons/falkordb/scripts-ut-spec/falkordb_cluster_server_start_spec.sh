@@ -44,6 +44,45 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
     unset ANNOUNCE_HOSTNAME_OVERRIDE
   }
 
+  Describe "falkordb_server_binary()"
+    bin_dir="./falkordb-server-bin"
+
+    server_bin_setup() {
+      saved_path="$PATH"
+      mkdir -p "$bin_dir"
+      printf '#!/bin/sh\n' > "$bin_dir/valkey-server"
+      chmod +x "$bin_dir/valkey-server"
+    }
+    Before 'server_bin_setup'
+
+    server_bin_un_setup() {
+      PATH="$saved_path"
+      rm -rf "$bin_dir"
+      unset FALKORDB_SERVER
+    }
+    After 'server_bin_un_setup'
+
+    It "runs valkey-server on an image that names it"
+      export FALKORDB_SERVER="valkey"
+      PATH="$bin_dir:$PATH"
+      When call falkordb_server_binary
+      The stdout should eq "valkey-server"
+    End
+
+    It "runs redis-server on an image that names no server"
+      PATH="$bin_dir:$PATH"
+      When call falkordb_server_binary
+      The stdout should eq "redis-server"
+    End
+
+    It "runs redis-server when the image names valkey but has no valkey-server"
+      export FALKORDB_SERVER="valkey"
+      PATH="/nonexistent"
+      When call falkordb_server_binary
+      The stdout should eq "redis-server"
+    End
+  End
+
   Describe "load_redis_template_conf()"
     setup() {
       echo "" > $redis_extra_conf
@@ -1929,6 +1968,7 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
     module_un_setup() {
       rm -rf "$module_dir"
       unset FALKORDB_ARGS
+      unset FALKORDB_REDIS_MIGRATION
       unset FALKORDB_EXTRA_MODULES_ARGS
     }
     After 'module_un_setup'
@@ -1954,6 +1994,20 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       When call build_redis_server_start_cmd "$module_dir"
       The status should be success
       The stdout should eq "redis-server /etc/redis/redis.conf"
+    End
+
+    It "relaxes the RDB version check for a migration from Redis, on Valkey only"
+      redis_server_process_name="valkey-server"
+      export FALKORDB_REDIS_MIGRATION=1
+      When call build_redis_server_start_cmd "$module_dir"
+      The stdout should start with "valkey-server /etc/redis/redis.conf --rdb-version-check relaxed --loadmodule"
+    End
+
+    It "ignores FALKORDB_REDIS_MIGRATION on Redis"
+      redis_server_process_name="redis-server"
+      export FALKORDB_REDIS_MIGRATION=1
+      When call build_redis_server_start_cmd "$module_dir"
+      The stdout should not include "rdb-version-check"
     End
   End
 
