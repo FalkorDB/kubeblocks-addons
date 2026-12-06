@@ -250,6 +250,21 @@ regenerate the password of an account it already created. Restoring one of
 its backups can bring back the password it was taken with too. Such a cluster
 keeps the shared password until it is changed.
 
+KubeBlocks generates the password with Go's `math/rand`, seeded from the
+current time, not with a cryptographic random generator, and the password is
+10 characters long. To use a stronger one, put it in a Secret and name the
+Secret in the component's `systemAccounts`. The Sentinel component has a
+`default` account of its own, which takes a Secret the same way:
+
+```yaml
+# snippet of cluster.yaml
+    systemAccounts:
+      - name: default
+        secretRef:
+          name: falkordb-default-password  # holds a `password` key
+          namespace: demo
+```
+
 #### Move a replication cluster to another addon version
 
 Each addon version installs its own ComponentDefinitions, such as
