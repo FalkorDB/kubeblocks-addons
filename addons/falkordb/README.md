@@ -1740,7 +1740,11 @@ It runs on the pod that holds the `primary` role and:
    (`CLIENT LIST` shows it as `name=sentinel-…`), most likely the source's,
    which would turn the promoted pod back into a replica;
 2. reads every pod's replication offset. If another pod received more of the
-   old source's stream, this pod replicates from it until it has caught up;
+   old source's stream, this pod replicates from it until it has caught up.
+   Offsets are only compared, not replication IDs: a pod restarted fenced
+   keeps its offset but gets a new replication ID. So a pod left on another
+   history of the source, one cut off while the source failed over, can't be
+   told apart, and may be picked for being ahead;
 3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets
    `replica-priority` back to `100` on every pod;
 4. with Sentinels, gives the Sentinel account `SLAVEOF` and `REPLICAOF` back
