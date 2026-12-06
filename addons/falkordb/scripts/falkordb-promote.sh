@@ -136,7 +136,7 @@ promote_cli_ok() {
 # A pod that answers with an error, such as NOAUTH or LOADING, may well be a
 # master: the promotion fails rather than leave it out.
 read_pod_states() {
-  declare -gA pod_role pod_offset pod_master
+  declare -gA pod_role pod_offset pod_master pod_link
   unreachable_pods=""
   local fqdn info role first
   for fqdn in $(split "$REDIS_POD_FQDN_LIST" ","); do
@@ -162,6 +162,7 @@ read_pod_states() {
     if [ "$role" = slave ] && [ -n "$master_host" ] && [ -n "$master_port" ]; then
       pod_master[$fqdn]="$master_host $master_port"
     fi
+    pod_link[$fqdn]=$(info_field "$info" master_link_status)
     echo "pod $fqdn: role $role, offset ${pod_offset[$fqdn]:-unknown}"
   done
 }
@@ -244,6 +245,20 @@ promote() {
     return 1
   fi
   read -r primary_host primary_port <<< "$addr"
+
+  # A pod still linked to a primary other than this one hasn't restarted
+  # fenced yet: it still replicates from the source, and authenticates with
+  # the source's account, which this pod would reject once it is pointed here.
+  local master_host
+  for fqdn in "${!pod_role[@]}"; do
+    [ "$fqdn" = "$target_fqdn" ] && continue
+    [ "${pod_role[$fqdn]}" = slave ] && [ "${pod_link[$fqdn]:-}" = up ] || continue
+    master_host="${pod_master[$fqdn]%% *}"
+    if [ "$master_host" != fenced.invalid ] && [ "$master_host" != "$primary_host" ] && [ "$master_host" != "$target_fqdn" ]; then
+      echo "Error: $fqdn still replicates from $master_host; wait until every pod has restarted fenced, then run the promotion again." >&2
+      return 1
+    fi
+  done
 
   # A cluster without a password keeps REPLICAOF away from the default user
   # while REPLICATION_MODE is set (see build_redis_default_accounts), and a

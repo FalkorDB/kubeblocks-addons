@@ -156,6 +156,19 @@ Describe "falkordb-promote.sh"
     The result of function calls should not include "ACL SETUSER"
   End
 
+  It "refuses while a pod still replicates from the source"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    echo "east-primary.example.com 6379" > "$STATE/$P2.master"
+    echo up > "$STATE/$P2.link"
+    When call promote
+    The status should be failure
+    The stderr should include "$P2 still replicates from east-primary.example.com; wait until every pod has restarted fenced"
+    The contents of file "$STATE/$P0.role" should eq "slave"
+    The result of function calls should not include "REPLICAOF"
+  End
+
   It "catches up from a pod that is ahead before it promotes"
     pod "$P0" slave 400
     pod "$P1" slave 450
