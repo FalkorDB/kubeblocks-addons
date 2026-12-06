@@ -1754,8 +1754,23 @@ pod that stopped answering, is named in the operation's log with the command
 to run by hand. Check the log of a failed promotion, and the pods' `INFO
 replication`, before you run it again.
 
-A pod that doesn't answer is left out; it follows the new primary once it
-restarts without `REPLICATION_MODE`. Running it again after it succeeded
+It refuses while a pod doesn't answer: that pod may have received more of the
+old source's stream than any pod that does, and it loses that part once it
+follows the new primary. Bring the pod back, or, to promote without it and
+accept that loss, add the parameter `ALLOW_UNREACHABLE_PODS: "true"`:
+
+```yaml
+  custom:
+    opsDefinitionName: falkordb-promote
+    components:
+      - componentName: falkordb
+        parameters:
+          - name: ALLOW_UNREACHABLE_PODS
+            value: "true"
+```
+
+A pod left out follows the new primary once it restarts without
+`REPLICATION_MODE`. Running it again after it succeeded
 changes nothing. Take `REPLICATION_MODE` away soon after: until then a pod
 that restarts is fenced again, and the cluster stops taking writes if that
 pod is the primary. Once it is gone, each pod that restarts asks the others

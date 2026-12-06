@@ -113,7 +113,7 @@ Describe "falkordb-promote.sh"
     SERVICE_PORT=6379
     FIXED_POD_IP_ENABLED=false
     PROMOTE_CATCH_UP_TIMEOUT=5
-    unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST ANNOUNCE_HOSTNAME_OVERRIDE STALLED SENTINEL_ACCOUNT
+    unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST ANNOUNCE_HOSTNAME_OVERRIDE STALLED SENTINEL_ACCOUNT ALLOW_UNREACHABLE_PODS
     unset REDIS_ADVERTISED_PORT REDIS_LB_ADVERTISED_PORT REDIS_HOST_NETWORK_PORT
   }
   teardown() { rm -rf "$STATE"; }
@@ -232,9 +232,32 @@ Describe "falkordb-promote.sh"
     The stderr should include "the pod to promote, doesn't answer"
   End
 
-  It "leaves out a pod that doesn't answer, and says so"
+  It "refuses, changing nothing, while a pod doesn't answer"
     pod "$P0" slave 500
     pod "$P1" slave 500
+    When call promote
+    The status should be failure
+    The stdout should include "pod $P2 doesn't answer"
+    The stderr should include "$P2 didn't answer, and may hold writes the others lack"
+    The contents of file "$STATE/$P0.role" should eq "slave"
+    The result of function calls should not include "REPLICAOF"
+    The result of function calls should not include "ACL SETUSER"
+  End
+
+  It "refuses a pod that doesn't answer unless ALLOW_UNREACHABLE_PODS is exactly true"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    ALLOW_UNREACHABLE_PODS="yes"
+    When call promote
+    The status should be failure
+    The stdout should include "pod $P2 doesn't answer"
+    The stderr should include "set ALLOW_UNREACHABLE_PODS"
+  End
+
+  It "leaves out a pod that doesn't answer with ALLOW_UNREACHABLE_PODS, and says so"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    ALLOW_UNREACHABLE_PODS="true"
     When call promote
     The status should be success
     The stdout should include "Warning: $P2 didn't answer"
@@ -258,6 +281,7 @@ Describe "falkordb-promote.sh"
     ANNOUNCE_HOSTNAME_OVERRIDE='$(POD_NAME).us.example.com'
     pod "$P0" slave 500
     pod "$P1" slave 500
+    pod "$P2" slave 500
     When call promote
     The status should be success
     The stdout should include "promoted"
@@ -270,6 +294,7 @@ Describe "falkordb-promote.sh"
     SENTINEL_ACCOUNT=1
     pod "$P0" slave 500
     pod "$P1" slave 500
+    pod "$P2" slave 500
     When call promote
     The status should be success
     The stdout should include "every sentinel monitors $P0:6379 as graph-falkordb"
@@ -288,6 +313,7 @@ Describe "falkordb-promote.sh"
     echo "$P1 6379" > "$STATE/sent-s-0.sent"
     pod "$P0" slave 500
     pod "$P1" slave 500
+    pod "$P2" slave 500
     When call promote
     The status should be success
     The stdout should include "monitors graph-falkordb at $P1 6379; removing it"
@@ -300,6 +326,7 @@ Describe "falkordb-promote.sh"
     echo "10.0.0.10 6379" > "$STATE/sent-s-0.sent"
     pod "$P0" slave 500
     pod "$P1" slave 500
+    pod "$P2" slave 500
     When call promote
     The status should be success
     The stdout should include "every sentinel monitors"
@@ -313,6 +340,7 @@ Describe "falkordb-promote.sh"
     echo "$P1 6379" > "$STATE/sent-s-0.sent"
     pod "$P0" slave 500
     pod "$P1" slave 500
+    pod "$P2" slave 500
     When call promote
     The status should be failure
     The stdout should include "removing it"
@@ -358,8 +386,9 @@ Describe "falkordb-promote.sh"
     register_to_sentinel() { echo "register $*" >> "$STATE/calls"; return 1; }
     pod "$P0" master 600
     pod "$P1" slave 600
-    echo "$P0 6379" > "$STATE/$P1.master"
-    for p in "$P0" "$P1"; do
+    pod "$P2" slave 600
+    for p in "$P1" "$P2"; do echo "$P0 6379" > "$STATE/$p.master"; done
+    for p in "$P0" "$P1" "$P2"; do
       echo 100 > "$STATE/$p.priority"
       granted "$p" default
       granted "$p" kbreplicator-sentinel
@@ -395,6 +424,7 @@ Describe "falkordb-promote.sh"
   It "fails on an error reply in redis-cli's terminal form too"
     pod "$P0" slave 500
     pod "$P1" master 900
+    pod "$P2" slave 500
     echo "(error) NOAUTH Authentication required." > "$STATE/$P1.error"
     When call promote
     The status should be failure
@@ -405,6 +435,7 @@ Describe "falkordb-promote.sh"
   It "refuses a master promoted by hand behind another pod"
     pod "$P0" master 400
     pod "$P1" slave 500
+    pod "$P2" slave 400
     When call promote
     The status should be failure
     The stdout should include "role master"
@@ -416,6 +447,7 @@ Describe "falkordb-promote.sh"
     REDIS_DEFAULT_PASSWORD=""
     pod "$P0" slave 400
     pod "$P1" slave 500
+    pod "$P2" slave 500
     STALLED=1
     PROMOTE_CATCH_UP_TIMEOUT=0
     When call promote
@@ -429,6 +461,7 @@ Describe "falkordb-promote.sh"
     REDIS_DEFAULT_PASSWORD=""
     pod "$P0" slave 500
     pod "$P1" slave 500
+    pod "$P2" slave 500
     acl_lacks_replicaof() {
       [ "$1" = "$P1" ] && { echo "Error: can't read the default account on $1" >&2; return 2; }
       return 0
@@ -461,7 +494,8 @@ Describe "falkordb-promote.sh"
     register_to_sentinel() { echo "register $*" >> "$STATE/calls"; return 1; }
     pod "$P0" slave 500
     pod "$P1" slave 500
-    for p in "$P0" "$P1"; do echo "$SENTINEL_RULES +slaveof" > "$STATE/$p.acl-kbreplicator-sentinel"; done
+    pod "$P2" slave 500
+    for p in "$P0" "$P1" "$P2"; do echo "$SENTINEL_RULES +slaveof" > "$STATE/$p.acl-kbreplicator-sentinel"; done
     When call promote
     The status should be failure
     The stderr should include "putting back"

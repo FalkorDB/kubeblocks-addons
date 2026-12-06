@@ -228,6 +228,12 @@ promote() {
     echo "Error: $target_fqdn, the pod to promote, doesn't answer." >&2
     return 1
   fi
+  # A pod that doesn't answer may have received more of the old source's
+  # stream than every pod that does; following the new primary drops that.
+  if ! is_empty "$unreachable_pods" && [ "${ALLOW_UNREACHABLE_PODS:-false}" != "true" ]; then
+    echo "Error: $unreachable_pods didn't answer, and may hold writes the others lack. Bring them back and run the promotion again, or set ALLOW_UNREACHABLE_PODS to \"true\" to promote without them and lose what only they hold." >&2
+    return 1
+  fi
   local fqdn
   for fqdn in "${!pod_role[@]}"; do
     if [ "$fqdn" != "$target_fqdn" ] && [ "${pod_role[$fqdn]}" = "master" ]; then

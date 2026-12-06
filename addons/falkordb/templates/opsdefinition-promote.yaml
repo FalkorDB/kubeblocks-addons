@@ -143,8 +143,21 @@ spec:
           valueFrom:
             envRef:
               envName: REDIS_HOST_NETWORK_PORT
+  parametersSchema:
+    openAPIV3Schema:
+      properties:
+        ALLOW_UNREACHABLE_PODS:
+          description: |
+            "true" promotes even when a pod doesn't answer. Such a pod may have
+            received more of the old source's stream than the pod promoted, and
+            that part is lost once it follows the new primary. By default the
+            promotion refuses while any pod doesn't answer.
+          type: string
+          enum: ["true", "false"]
   actions:
     - name: promote
+      ## only parameters listed here are passed to the workload as env.
+      parameters: ["ALLOW_UNREACHABLE_PODS"]
       workload:
         type: Pod
         podInfoExtractorName: promote
