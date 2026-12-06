@@ -228,14 +228,17 @@ catch_up() {
 # sentinel-<id>-pubsub once it has logged in; one that can't log in can't
 # change a pod's role either.
 check_no_sentinel_clients() {
-  local fqdn clients sentinels own="" sentinel addr
+  local fqdn clients sentinels own="" sentinel addr status
   for sentinel in $(split "${SENTINEL_POD_FQDN_LIST:-}" ","); do
     own="$own $(getent hosts "$sentinel" | awk '{print $1}' | tr '\n' ' ')"
   done
   for fqdn in "${!pod_role[@]}"; do
-    clients=$(promote_cli "$fqdn" CLIENT LIST | tr -d '\r') || true
-    if is_error_reply "$clients"; then
-      echo "Error: $fqdn answered '${clients%%$'\n'*}' to CLIENT LIST, so the Sentinels connected to it are unknown; run the promotion again." >&2
+    status=0
+    clients=$(promote_cli "$fqdn" CLIENT LIST) || status=$?
+    clients=$(printf '%s' "$clients" | tr -d '\r')
+    # A pod that stopped answering, or answered in part, may hide one.
+    if [ "$status" -ne 0 ] || is_error_reply "$clients"; then
+      echo "Error: $fqdn answered '${clients%%$'\n'*}' (exit $status) to CLIENT LIST, so the Sentinels connected to it are unknown; run the promotion again." >&2
       return 1
     fi
     sentinels=""

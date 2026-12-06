@@ -81,7 +81,10 @@ Describe "falkordb-promote.sh"
         echo "$(cat "$STATE/$host.acl-$3") ${*:4}" > "$STATE/$host.acl-$3"
         echo OK
         ;;
-      "CLIENT LIST") cat "$STATE/$host.clients" 2>/dev/null || true ;;
+      "CLIENT LIST")
+        cat "$STATE/$host.clients" 2>/dev/null || true
+        [ ! -f "$STATE/$host.clients-fail" ] || return 124
+        ;;
       "CONFIG GET replica-priority") printf 'replica-priority\n%s\n' "$(cat "$STATE/$host.priority")" ;;
       "CONFIG SET replica-priority "*) echo "$4" > "$STATE/$host.priority"; echo OK ;;
       *) echo OK ;;
@@ -229,6 +232,17 @@ Describe "falkordb-promote.sh"
     The status should be success
     The stdout should include "promoted"
     The contents of file "$STATE/$P0.role" should eq "master"
+  End
+
+  It "fails, changing nothing, when a pod stops answering while it lists its clients"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 500
+    : > "$STATE/$P1.clients-fail"
+    When call promote
+    The status should be failure
+    The stderr should include "$P1 answered '' (exit 124) to CLIENT LIST"
+    The result of function calls should not include "REPLICAOF"
   End
 
   It "fails, changing nothing, when a pod won't list its clients"
