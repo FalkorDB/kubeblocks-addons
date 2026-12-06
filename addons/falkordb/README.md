@@ -1618,13 +1618,14 @@ hold its server thread for many seconds at a time while it builds a large
 index, such as a full-text index over a large text property, and each replica
 does the same when it replays the build. With a shorter timeout the cluster
 takes that busy primary for a dead one and promotes a replica in the middle of
-the build. A primary is failed over once it has been silent for 30 s in all,
-counting any time it was busy before a restart as well as the restart itself.
-A restart took about 12 s in the e2e tests, so a primary that restarts while
-it is answering is back in time; one that is silent for longer than 30 s, for
-whatever reason, is failed over. A primary that is really gone is failed over
-about 30 s after it went. A build that holds the server thread for longer than
-the timeout still gets its primary failed over.
+the build. 30 s is the failure detection time: once a primary has been silent
+for 30 s in all, counting any time it was busy before a restart as well as the
+restart itself, the other nodes mark it failed and its replica stands for
+election. A restart took about 12 s in the e2e tests, so a primary that
+restarts while it is answering is back in time. A primary that is silent for
+longer, whether really gone or held by a build, is failed over a few seconds
+after the 30 s, provided a replica of it is up and a majority of the primaries
+vote for it; otherwise its slots stay unavailable until it comes back.
 
 The pod's readiness probe allows the same time: a PING that takes several
 seconds does not make the pod not ready, and about 30 s without an answer does.
