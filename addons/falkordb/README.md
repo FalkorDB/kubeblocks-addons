@@ -1610,6 +1610,31 @@ spec:
       stop: false # set to `true` to stop all components
 ```
 
+#### Failure detection in a sharded cluster
+
+A shard's primary is failed over when the other nodes have not heard from it
+on the cluster bus for `cluster-node-timeout`, 30 s by default. FalkorDB can
+hold its server thread for many seconds at a time while it builds a large
+index, such as a full-text index over a large text property, and each replica
+does the same when it replays the build. With a shorter timeout the cluster
+takes that busy primary for a dead one and promotes a replica in the middle of
+the build. 30 s is also the Sentinel `down-after-milliseconds`, so a primary
+that restarts is back before it is failed over. A primary that is really gone
+is failed over about 30 s after it went.
+
+The pod's readiness probe allows the same time: a PING that takes several
+seconds does not make the pod not ready, and about 30 s without an answer does.
+The pod is never restarted for not answering.
+
+`cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
+to 5 s; to change it on a database that still runs with that (check with
+`CONFIG GET cluster-node-timeout`), use a Reconfiguring operation on the sharding (see [Reconfigure](#reconfigure)), which
+applies it with `CONFIG SET` and restarts no pod. Check with
+`CONFIG GET cluster-node-timeout` on a pod of every shard that it was applied.
+
+If an index build still holds a primary for longer than the timeout, raise it
+for the duration of the build and set it back afterwards.
+
 ## Reference
 
 [^1]: Sentinel: <https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/>

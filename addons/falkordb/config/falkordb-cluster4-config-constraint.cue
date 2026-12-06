@@ -73,8 +73,10 @@
 	"cluster-enabled"?: string & "yes" | "no"
 
 	// Cluster node timeout in milliseconds, the amount of time a node must be
-	// unreachable for it to be considered in failure state.
-	"cluster-node-timeout": int & >=1 | *5000
+	// unreachable for it to be considered in failure state. 30000 lets a node
+	// whose server thread is busy building a large index finish it without
+	// being failed over.
+	"cluster-node-timeout": int & >=1 | *30000
 
 	"cluster-preferred-endpoint-type"?: string & "tls-dynamic" | "ip"
 
