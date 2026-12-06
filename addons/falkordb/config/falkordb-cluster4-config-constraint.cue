@@ -74,8 +74,9 @@
 
 	// Cluster node timeout in milliseconds, the amount of time a node must be
 	// unreachable for it to be considered in failure state. 30000 lets a node
-	// whose server thread is busy building a large index finish it without
-	// being failed over.
+	// whose server thread is held for less than 30 s at a time, as while it
+	// builds a large index, keep its role; a node held for longer is still
+	// failed over.
 	"cluster-node-timeout": int & >=1 | *30000
 
 	"cluster-preferred-endpoint-type"?: string & "tls-dynamic" | "ip"

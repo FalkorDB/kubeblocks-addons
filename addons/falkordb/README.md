@@ -1618,9 +1618,10 @@ hold its server thread for many seconds at a time while it builds a large
 index, such as a full-text index over a large text property, and each replica
 does the same when it replays the build. With a shorter timeout the cluster
 takes that busy primary for a dead one and promotes a replica in the middle of
-the build. 30 s is also the Sentinel `down-after-milliseconds`, so a primary
+the build. 30 s also outlasts a primary's restart, about 12 s, so a primary
 that restarts is back before it is failed over. A primary that is really gone
-is failed over about 30 s after it went.
+is failed over about 30 s after it went. A build that holds the server thread
+for longer than the timeout still gets its primary failed over.
 
 The pod's readiness probe allows the same time: a PING that takes several
 seconds does not make the pod not ready, and about 30 s without an answer does.
@@ -1628,9 +1629,31 @@ The pod is never restarted for not answering.
 
 `cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
 to 5 s; to change it on a database that still runs with that (check with
-`CONFIG GET cluster-node-timeout`), use a Reconfiguring operation on the sharding (see [Reconfigure](#reconfigure)), which
-applies it with `CONFIG SET` and restarts no pod. Check with
-`CONFIG GET cluster-node-timeout` on a pod of every shard that it was applied.
+`CONFIG GET cluster-node-timeout`), use a Reconfiguring operation whose
+`componentName` is the sharding's name, `shard` in
+`examples/falkordb/cluster-sharding.yaml`. It applies the value with
+`CONFIG SET` and restarts no pod:
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-sharding-node-timeout
+  namespace: demo
+spec:
+  clusterName: falkordb-sharding
+  type: Reconfiguring
+  reconfigures:
+  - componentName: shard
+    parameters:
+    - key: cluster-node-timeout
+      value: '30000'
+```
+
+KubeBlocks 1.2.0-alpha.1 applies a Reconfiguring operation on a sharding to
+only one shard. Check with `CONFIG GET cluster-node-timeout` on a pod of every
+shard, and run `CONFIG SET cluster-node-timeout 30000` on the pods of any shard
+that still has the old value.
 
 If an index build still holds a primary for longer than the timeout, raise it
 for the duration of the build and set it back afterwards.
