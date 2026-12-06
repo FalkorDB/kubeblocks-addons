@@ -1631,7 +1631,9 @@ comes back, the primary's slots are unavailable.
 
 The pod's readiness probe allows the same time: a PING that takes several
 seconds does not make the pod not ready, and about 30 s without an answer does.
-The pod is never restarted for not answering.
+The pod is never restarted for not answering. The probe's window is fixed: with
+a larger `cluster-node-timeout`, a busy pod shows not ready after about 30 s
+while the cluster still counts it as up, and is ready again once it answers.
 
 `cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
 to 5 s; to change it on a database that still runs with that (check with
