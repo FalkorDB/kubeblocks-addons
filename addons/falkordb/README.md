@@ -1618,10 +1618,11 @@ hold its server thread for many seconds at a time while it builds a large
 index, such as a full-text index over a large text property, and each replica
 does the same when it replays the build. With a shorter timeout the cluster
 takes that busy primary for a dead one and promotes a replica in the middle of
-the build. 30 s also outlasts a primary's restart, which took about 12 s in
-the e2e tests, so a primary that restarts that fast is back before it is failed
-over; one that takes longer than 30 s to come back is failed over. A primary
-that is really gone is failed over about 30 s after it went. A build that holds
+the build. A primary is failed over once it has been silent for 30 s in all,
+counting any time it was busy before a restart as well as the restart itself.
+A restart took about 12 s in the e2e tests, so a primary that restarts while
+it is answering is back in time; one that is silent for longer than 30 s, for
+whatever reason, is failed over. A primary that is really gone is failed over about 30 s after it went. A build that holds
 the server thread for longer than the timeout still gets its primary failed
 over.
 
@@ -1660,8 +1661,8 @@ spec:
 
 On that KubeBlocks version the new value may not reach every running server.
 Run `CONFIG GET cluster-node-timeout` on every pod of every shard, not one pod
-per shard, and `CONFIG SET cluster-node-timeout 30000` on each pod that still
-reports 5000. `CONFIG SET` alone changes only the running server: without the
+per shard, and `CONFIG SET cluster-node-timeout 30000` on each pod that reports
+any other value. `CONFIG SET` alone changes only the running server: without the
 Reconfiguring operation a pod that restarts goes back to the value in its
 `redis.conf`.
 
