@@ -254,15 +254,25 @@ KubeBlocks generates the password with Go's `math/rand`, seeded from the
 current time, not with a cryptographic random generator, and the password is
 10 characters long. To use a stronger one, put it in a Secret and name the
 Secret in the component's `systemAccounts`. The Sentinel component has a
-`default` account of its own, which takes a Secret the same way:
+`default` account of its own, so give it one separately if it should use a
+Secret too:
 
 ```yaml
 # snippet of cluster.yaml
-    systemAccounts:
-      - name: default
-        secretRef:
-          name: falkordb-default-password  # holds a `password` key
-          namespace: demo
+spec:
+  componentSpecs:
+    - name: falkordb
+      systemAccounts:
+        - name: default
+          secretRef:
+            name: falkordb-default-password  # holds a `password` key
+            namespace: demo
+    - name: falkordb-sent
+      systemAccounts:
+        - name: default
+          secretRef:
+            name: falkordb-sent-default-password
+            namespace: demo
 ```
 
 #### Move a replication cluster to another addon version
