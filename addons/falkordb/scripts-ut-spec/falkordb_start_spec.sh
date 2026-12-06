@@ -121,6 +121,37 @@ Describe "FalkorDB Start Bash Script Tests"
       End
     End
 
+    Context 'when REPLICATION_MODE is set'
+      setup() {
+        echo "" > $redis_real_conf
+        echo "" > $redis_acl_file
+        export REDIS_SENTINEL_PASSWORD="sentinel_password"
+        export REPLICATION_MODE="follower"
+      }
+      Before 'setup'
+
+      un_setup() {
+        unset REDIS_SENTINEL_PASSWORD REPLICATION_MODE
+      }
+      After 'un_setup'
+
+      It "leaves Sentinel no way to point the pod at another primary"
+        When call build_redis_default_accounts
+        The status should be success
+        The stdout should include "build default accounts succeeded!"
+        The contents of file "$redis_acl_file" should include "user $REDIS_SENTINEL_USER on allchannels +multi +ping +exec"
+        The contents of file "$redis_acl_file" should not include "+slaveof"
+      End
+
+      It "keeps a password-less default user, which Sentinel then uses, from redirecting the pod"
+        unset REDIS_SENTINEL_PASSWORD REDIS_DEFAULT_PASSWORD
+        When call build_redis_default_accounts
+        The status should be success
+        The stdout should include "build default accounts succeeded!"
+        The contents of file "$redis_acl_file" should include "user default on nopass ~* &* +@all -slaveof -replicaof"
+      End
+    End
+
     Context 'when default password environment variables exist'
       setup() {
         echo "" > $redis_real_conf
@@ -270,6 +301,265 @@ Describe "FalkorDB Start Bash Script Tests"
       unset TLS_MOUNT_PATH
       When call build_redis_tls_config
       The contents of file "$redis_real_conf" should include "tls-cert-file /etc/pki/tls/tls.crt"
+    End
+  End
+
+  Describe "build_replicaof_config() with REPLICATION_MODE"
+    setup_external() {
+      echo "" > $redis_real_conf
+      unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST
+      init_or_get_primary_from_redis_sentinel() { echo "asked sentinel"; }
+    }
+    Before 'setup_external'
+
+    cleanup_external() {
+      unset REPLICATION_MODE REPLICATION_SOURCE_HOST REPLICATION_SOURCE_PORT
+    }
+    After 'cleanup_external'
+
+    It "follows the source and is never promoted, without asking sentinel for a primary"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="graph-falkordb-0.east.example.com"
+      REPLICATION_SOURCE_PORT="6380"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should not include "asked sentinel"
+      The stdout should include "starting as a replica of graph-falkordb-0.east.example.com:6380"
+      The contents of file "$redis_real_conf" should include "replicaof graph-falkordb-0.east.example.com 6380"
+      The contents of file "$redis_real_conf" should include "replica-priority 0"
+      The contents of file "$redis_real_conf" should include "replica-read-only yes"
+      The contents of file "$redis_real_conf" should not include 'rename-command'
+    End
+
+    It "takes the default port when the source has none"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should include "starting as a replica of source.example.com:6379"
+      The contents of file "$redis_real_conf" should include "replicaof source.example.com 6379"
+    End
+
+    It "fences the pod as a replica of a host that never resolves"
+      REPLICATION_MODE="fenced"
+      REPLICATION_SOURCE_HOST="ignored.example.com"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should not include "asked sentinel"
+      The contents of file "$redis_real_conf" should include "replicaof fenced.invalid $service_port"
+      The contents of file "$redis_real_conf" should include "replica-priority 0"
+      The contents of file "$redis_real_conf" should include "replica-read-only yes"
+      The contents of file "$redis_real_conf" should not include 'rename-command'
+      The contents of file "$redis_real_conf" should not include "ignored.example.com"
+    End
+
+    It "fails a follower with no source"
+      REPLICATION_MODE="follower"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "REPLICATION_SOURCE_HOST is not set"
+    End
+
+    It "fails a source port that is not a number"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="63 79"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a port number"
+    End
+
+    It "fails source port 0, outside 1-65535"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="0"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a port number"
+    End
+
+    It "fails source port 65536, outside 1-65535"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="65536"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a port number"
+    End
+
+    It "takes the highest port"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST="source.example.com"
+      REPLICATION_SOURCE_PORT="65535"
+      When call build_replicaof_config
+      The status should be success
+      The stdout should include "source.example.com:65535"
+      The contents of file "$redis_real_conf" should include "replicaof source.example.com 65535"
+    End
+
+    It "fails a source host that is not a name or an address"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_HOST=$'source.example.com\nreplicaof evil'
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "is not a host name or address"
+    End
+
+    It "fails a mode it does not know"
+      REPLICATION_MODE="primary"
+      When run build_replicaof_config
+      The status should be failure
+      The stdout should include "unknown REPLICATION_MODE 'primary'"
+    End
+  End
+
+  Describe "build_replication_source_auth()"
+    setup_auth() {
+      echo "" > $redis_real_conf
+      REDIS_REPL_USER="kbreplicator"
+    }
+    Before 'setup_auth'
+
+    cleanup_auth() {
+      unset REPLICATION_MODE REPLICATION_SOURCE_USER REPLICATION_SOURCE_PASSWORD REDIS_REPL_USER
+    }
+    After 'cleanup_auth'
+
+    It "authenticates a follower with the source's account"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_USER="east-replicator"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      When call build_replication_source_auth
+      The status should be success
+      The stdout should include "as east-replicator"
+      The stdout should not include "east-secret"
+      The contents of file "$redis_real_conf" should include 'masteruser "east-replicator"'
+      The contents of file "$redis_real_conf" should include 'masterauth "east-secret"'
+    End
+
+    It "keeps the source password out of the trace"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      # what the helpers do outside unit tests
+      unset_xtrace_when_ut_mode_false() { set +x; }
+      set_xtrace_when_ut_mode_false() { set -x; }
+      traced() { set -x; build_replication_source_auth; set +x; }
+      When call traced
+      The status should be success
+      The stdout should include "as kbreplicator"
+      The stderr should not include "east-secret"
+      The contents of file "$redis_real_conf" should include 'masterauth "east-secret"'
+    End
+
+    It "quotes a password redis.conf would otherwise split or end"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_PASSWORD=$'a b"c\\d\nreplicaof evil 1'
+      # a directive of its own would start a line
+      directive_lines() { grep -c '^replicaof' "$redis_real_conf" || true; }
+      When call build_replication_source_auth
+      The status should be success
+      The stdout should include "as kbreplicator"
+      The contents of file "$redis_real_conf" should include 'masterauth "a b\"c\\d\nreplicaof evil 1"'
+      The result of function directive_lines should eq 0
+    End
+
+    It "keeps this deployment's replication user when the source names none"
+      REPLICATION_MODE="follower"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      When call build_replication_source_auth
+      The status should be success
+      The stdout should include "as kbreplicator"
+      The contents of file "$redis_real_conf" should include 'masteruser "kbreplicator"'
+    End
+
+    It "writes nothing without a source password"
+      REPLICATION_MODE="follower"
+      When call build_replication_source_auth
+      The status should be success
+      The contents of file "$redis_real_conf" should not include "masterauth"
+    End
+
+    It "writes nothing for a fenced deployment"
+      REPLICATION_MODE="fenced"
+      REPLICATION_SOURCE_PASSWORD="east-secret"
+      When call build_replication_source_auth
+      The status should be success
+      The contents of file "$redis_real_conf" should not include "masterauth"
+    End
+  End
+
+  Describe "remove_component_from_sentinels()"
+    setup_sentinels() {
+      SENTINEL_COMPONENT_NAME="graph-falkordb-sent"
+      SENTINEL_POD_FQDN_LIST="sent-0.example,sent-1.example,sent-2.example"
+      REDIS_COMPONENT_NAME="graph-falkordb"
+      timeout() { shift; "$@"; }
+    }
+    Before 'setup_sentinels'
+
+    cleanup_sentinels() {
+      unset SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST REDIS_COMPONENT_NAME CUSTOM_SENTINEL_MASTER_NAME SENTINEL_PASSWORD SENTINEL_USER
+    }
+    After 'cleanup_sentinels'
+
+    It "asks every sentinel to forget the deployment and goes on past one that cannot be asked"
+      redis-cli() {
+        case "$*" in
+          *sent-0.example*) printf 'OK\r\n' ;;
+          *sent-1.example*) echo "ERR No such master with that name" ;;
+          *) echo "Could not connect to Redis at sent-2.example:26379: Connection refused" >&2; return 1 ;;
+        esac
+      }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should include "sentinel sent-0.example no longer monitors graph-falkordb."
+      The stdout should include "sentinel sent-1.example does not monitor graph-falkordb."
+      The stdout should include "Warning: could not make sentinel sent-2.example stop monitoring graph-falkordb: Could not connect"
+    End
+
+    It "keeps going under set -e when a sentinel cannot be reached"
+      redis-cli() { echo "Could not connect to Redis at sent:26379: Connection refused" >&2; return 1; }
+      strict() { set -e; remove_component_from_sentinels; echo "still starting"; }
+      When run strict
+      The status should be success
+      The stdout should include "Warning: could not make sentinel sent-2.example stop monitoring"
+      The stdout should include "still starting"
+    End
+
+    It "uses the custom master name and passes the password outside the arguments"
+      CUSTOM_SENTINEL_MASTER_NAME="mymaster"
+      SENTINEL_PASSWORD="sentinel-secret"
+      SENTINEL_POD_FQDN_LIST="sent-0.example"
+      SENTINEL_USER="sentinel-admin"
+      redis-cli() { echo "args=$* auth=$REDISCLI_AUTH"; }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should include "--user sentinel-admin"
+      The stdout should include "sentinel remove mymaster"
+      The stdout should include "auth=sentinel-secret"
+      The stdout should not include "-a sentinel-secret"
+    End
+
+    It "sends no password to a password-less sentinel, even one inherited"
+      export REDISCLI_AUTH="inherited-secret"
+      # A password-less sentinel rejects the AUTH an inherited password sends.
+      redis-cli() {
+        if [ -n "${REDISCLI_AUTH:-}" ]; then echo "ERR AUTH <password> called without any password configured"; return 0; fi
+        printf 'OK\r\n'
+      }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should include "sentinel sent-0.example no longer monitors graph-falkordb."
+      The stdout should not include "Warning"
+      The variable REDISCLI_AUTH should eq "inherited-secret"
+    End
+
+    It "does nothing without sentinels"
+      unset SENTINEL_COMPONENT_NAME
+      redis-cli() { echo "called"; }
+      When call remove_component_from_sentinels
+      The status should be success
+      The stdout should eq ""
     End
   End
 
@@ -805,8 +1095,9 @@ Describe "FalkorDB Start Bash Script Tests"
       }
       Before "setup"
 
-      It "gets default primary node if SENTINEL_COMPONENT_NAME is not set"
+      It "gets default primary node if SENTINEL_COMPONENT_NAME is not set and there is no data"
         Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+        redis_data_dir_has_persisted_data() { return 1; }
         get_default_initialize_primary_node() {
           # shellcheck disable=SC2034
           primary="fake-primary"
@@ -815,9 +1106,160 @@ Describe "FalkorDB Start Bash Script Tests"
         }
         When call init_or_get_primary_from_redis_sentinel
         The status should be success
-        The stdout should include "SENTINEL_COMPONENT_NAME env is not set, try to use default primary node"
+        The stdout should include "SENTINEL_COMPONENT_NAME env is not set and ./falkordb-data has no persisted data, use default primary node"
         The variable primary should eq "fake-primary"
         The variable primary_port should eq "fake-primary-port"
+      End
+
+      Context "and the pod has data"
+        setup_peers() {
+          CURRENT_POD_NAME="redis-1"
+          REDIS_COMPONENT_NAME="redis"
+          REDIS_POD_FQDN_LIST="redis-0.redis-headless.default,redis-1.redis-headless.default,redis-2.redis-headless.default"
+          REDIS_POD_NAME_LIST="redis-0,redis-1,redis-2"
+          service_port=6379
+        }
+        cleanup_peers() { unset CURRENT_POD_NAME REDIS_COMPONENT_NAME REDIS_POD_FQDN_LIST REDIS_POD_NAME_LIST; }
+        Before "setup_peers"
+        After "cleanup_peers"
+        redis_data_dir_has_persisted_data() { persisted_data_entry="dump.rdb"; return 0; }
+
+        It "follows a pod that runs as master, such as one promoted out of REPLICATION_MODE"
+          Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+          get_peer_replication_role() {
+            case "$1" in
+              redis-2.*) echo "master" ;;
+              *) echo "slave redis-2.redis-headless.default 6379" ;;
+            esac
+          }
+          When call init_or_get_primary_from_redis_sentinel
+          The status should be success
+          The stdout should include "follow the live primary redis-2.redis-headless.default"
+          The variable primary should eq "redis-2.redis-headless.default"
+          The variable primary_port should eq "6379"
+        End
+
+        It "takes the role back when the replicas still follow this pod"
+          Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+          get_peer_replication_role() { echo "slave redis-1.redis-headless.default 6379"; }
+          When call init_or_get_primary_from_redis_sentinel
+          The status should be success
+          The stdout should include "replicate from this pod, take the primary role back."
+          The variable primary should eq "redis-1.redis-headless.default"
+        End
+
+        It "takes the default when no other pod answers"
+          Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+          get_peer_replication_role() { :; }
+          When call init_or_get_primary_from_redis_sentinel
+          The status should be success
+          The stdout should include "no other pod is running as primary, use default primary node."
+          The variable primary should eq "redis-0.redis-headless.default"
+        End
+
+        Context "and a recorded role"
+          setup_record() { last_role_file=$(mktemp); }
+          cleanup_record() { rm -f "$last_role_file"; }
+          Before "setup_record"
+          After "cleanup_record"
+
+          It "takes the role back when no other pod answers and this pod last ran as primary"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "master redis-1" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "no other pod answers and this pod last ran as primary, take the primary role back."
+            The variable primary should eq "redis-1.redis-headless.default"
+          End
+
+          It "ignores a record that names another pod, such as one copied from its volume"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "master redis-0" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-0.redis-headless.default"
+          End
+
+          It "ignores a record with a role it doesn't know"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "primary-ish redis-1" > "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-0.redis-headless.default"
+          End
+
+          It "takes the default when there is no record"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            rm -f "$last_role_file"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-0.redis-headless.default"
+          End
+
+          It "still follows a live master over the record"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "master redis-1" > "$last_role_file"
+            get_peer_replication_role() {
+              case "$1" in
+                redis-2.*) echo "master" ;;
+                *) ;;
+              esac
+            }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "follow the live primary redis-2.redis-headless.default"
+            The variable primary should eq "redis-2.redis-headless.default"
+          End
+
+          It "waits for another pod when this pod last ran as a replica, and follows the master that answers"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "slave redis-1" > "$last_role_file"
+            rounds=$(mktemp)
+            get_peer_replication_role() {
+              # redis-2 answers from the second round on
+              case "$1" in
+                redis-2.*) [ "$(wc -l < "$rounds")" -ge 2 ] && echo "master" ;;
+                redis-0.*) echo x >> "$rounds" ;;
+              esac
+            }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "waiting for the primary to answer (attempt 1/12)"
+            The stdout should not include "attempt 2/12"
+            The variable primary should eq "redis-2.redis-headless.default"
+            rm -f "$rounds"
+          End
+
+          It "refuses the default when this pod last ran as a replica and no other pod ever answers"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "slave redis-1" > "$last_role_file"
+            last_role_wait_rounds=2
+            get_peer_replication_role() { :; }
+            When run init_or_get_primary_from_redis_sentinel
+            The status should be failure
+            The stdout should include "attempt 2/2"
+            The stdout should include "Error: no other pod answers and this pod last ran as a replica; refusing to pick the default primary"
+          End
+
+          It "takes the default when this pod last ran as a replica but has no other pod"
+            Skip if "shell type and version unmatch, please check!" should_skip_when_shell_type_and_version_invalid
+            echo "slave redis-1" > "$last_role_file"
+            REDIS_POD_FQDN_LIST="redis-1.redis-headless.default"
+            REDIS_POD_NAME_LIST="redis-1"
+            get_peer_replication_role() { :; }
+            When call init_or_get_primary_from_redis_sentinel
+            The status should be success
+            The stdout should include "use default primary node."
+            The variable primary should eq "redis-1.redis-headless.default"
+          End
+        End
       End
     End
 
@@ -1173,7 +1615,7 @@ Describe "FalkorDB Start Bash Script Tests"
           get_peer_replication_role() { echo "master"; }
           When run init_or_get_primary_from_redis_sentinel
           The status should be failure
-          The stdout should include "Error: cannot tell which pod is the live primary (both redis-0.redis-headless.default and redis-2.redis-headless.default run as master); refusing to pick a primary while sentinel monitors none. Exiting."
+          The stdout should include "Error: cannot tell which pod is the live primary (both redis-0.redis-headless.default and redis-2.redis-headless.default run as master); refusing to pick a primary. Exiting."
           The stdout should not include "default primary fallback called"
           The stderr should include "Function 'get_master_addr_by_name_from_sentinel' failed after 1 retries"
         End

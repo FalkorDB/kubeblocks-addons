@@ -19,4 +19,7 @@ if [ "$(datasafed list ${backupFile})" == "${backupFile}" ]; then
 else
    datasafed pull "${DP_BACKUP_NAME}.tar.gz" - | tar -xzvf - -C ${DATA_DIR}
 fi
+# A backup taken before the role record was left out of it names the pod it
+# came from; restored to every pod it would mislead the start script.
+rm -f "${DATA_DIR}/.kb_last_role" "${DATA_DIR}/.kb_last_role.tmp"
 rm -rf ${data_protection_file} && sync

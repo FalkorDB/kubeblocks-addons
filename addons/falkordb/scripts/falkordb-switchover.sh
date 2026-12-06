@@ -94,6 +94,16 @@ check_environment_exist() {
     "REDIS_COMPONENT_NAME"
   )
 
+  # A follower or fenced deployment has no primary of its own to hand over, and
+  # none of its pods may be promoted (see falkordb-start.sh). The pod that holds
+  # the primary role only does so for KubeBlocks (see falkordb-role-probe.sh),
+  # which still calls this before restarting it in a rolling update, and the
+  # preStop calls it too, so there is nothing to do and nothing to fail.
+  if [ -n "${REPLICATION_MODE:-}" ]; then
+    echo "REPLICATION_MODE is $REPLICATION_MODE: this deployment follows a primary outside it, nothing to switch over."
+    exit 0
+  fi
+
   if [[ ${COMPONENT_REPLICAS} -lt 2 ]]; then
     exit 0
   fi

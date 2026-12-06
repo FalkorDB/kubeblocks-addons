@@ -1647,6 +1647,167 @@ spec:
       stop: false # set to `true` to stop all components
 ```
 
+#### Follow a primary outside the cluster
+
+A replication cluster can replicate from a primary it doesn't run, such as a
+FalkorDB in another Kubernetes cluster, as a warm standby. Set these on the
+FalkorDB component's `env`:
+
+| Variable | Meaning |
+| --- | --- |
+| `REPLICATION_MODE` | `follower` to replicate from the source, `fenced` to follow nothing. |
+| `REPLICATION_SOURCE_HOST` | The source primary's address, required for `follower`. Use an address that follows the primary, such as the source's primary Service behind external DNS, so a failover there doesn't strand the follower. |
+| `REPLICATION_SOURCE_PORT` | The source's port, `6379` by default. |
+| `REPLICATION_SOURCE_USER` | The source's replication user, `kbreplicator` for a source run by this addon. Defaults to this cluster's own. |
+| `REPLICATION_SOURCE_PASSWORD` | Its password, from a Secret (`secretKeyRef`). For a source run by this addon, it's the `password` of the source's `<cluster>-falkordb-account-default` Secret, copied over. Without it, the follower uses its own replication password. |
+
+```yaml
+# snippet of cluster.yaml
+  componentSpecs:
+    - name: falkordb
+      env:
+        - name: REPLICATION_MODE
+          value: follower
+        - name: REPLICATION_SOURCE_HOST
+          value: falkordb-primary.east.example.com
+        - name: REPLICATION_SOURCE_USER
+          value: kbreplicator
+        - name: REPLICATION_SOURCE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: east-falkordb-replication
+              key: password
+```
+
+In either mode:
+
+- every pod starts as a replica (of the source, or of `fenced.invalid`, which
+  never resolves) with `replica-priority 0` and `replica-read-only yes`, so it
+  serves reads, refuses writes with `READONLY`, and Sentinel never promotes it
+  (an operator still can by hand, see below). A reconfigure that would change
+  either is refused;
+- the cluster's Sentinels stop monitoring it: each pod that starts asks them to
+  `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
+  a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a
+  Sentinel that couldn't be asked can't redirect a pod either;
+- a pod that runs as master, once promoted, holds the `primary` role (the
+  lowest of them, if two were promoted by hand).
+  Otherwise the pod with the lowest ordinal that answers holds it, because
+  KubeBlocks needs one to finish provisioning and the primary Service needs an
+  endpoint: ordinal 0, or the next pod while ordinal 0 is down. It's a replica
+  like the others and takes no writes. Switchover and registering to Sentinel
+  do nothing.
+
+A fenced cluster keeps its data, so it is the state to put a former primary in
+before deciding what to do with it. Changing the mode or the source restarts
+the pods. Setting `REPLICATION_MODE` on a cluster that has a primary isn't
+supported yet: fence it. It works in the `replication` and `standalone`
+topologies; sharded clusters don't support it.
+
+To give a fenced cluster a primary of its own again, run the
+`falkordb-promote` operation, then take `REPLICATION_MODE` and the
+`REPLICATION_SOURCE_*` variables away. If the source still runs, fence it
+first: its Sentinels know this cluster's pods as replicas of their primary,
+and turn a promoted pod back into one whenever they can log in to it. Each
+pod of a fenced source asks its Sentinels to forget the source as it starts,
+which is best effort. Wait until every source pod has restarted fenced
+(`INFO replication` shows `master_host:fenced.invalid`), then check that
+`SENTINEL MASTERS` on each of the source's Sentinels lists nothing; run
+`SENTINEL REMOVE <source component>` on any that still does.
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-promote
+spec:
+  clusterName: falkordb
+  type: Custom
+  custom:
+    opsDefinitionName: falkordb-promote
+    components:
+      - componentName: falkordb
+```
+
+It runs on the pod that holds the `primary` role and:
+
+1. refuses unless `REPLICATION_MODE` is `fenced`; when another pod already
+   runs as master; when a pod answers with an error, such as `NOAUTH`, so its
+   role is unknown; when this pod was promoted by hand behind another pod; or
+   when a pod still replicates from the source, because it hasn't restarted
+   fenced yet and would log in to the promoted pod with the source's account;
+   or while a Sentinel other than this cluster's own is logged in to a pod
+   (`CLIENT LIST` shows it as `name=sentinel-…`), most likely the source's,
+   which would turn the promoted pod back into a replica;
+2. reads every pod's replication offset. If another pod received more of the
+   old source's stream, this pod replicates from it until it has caught up.
+   Offsets are only compared, not replication IDs: a pod restarted fenced
+   keeps its offset but gets a new replication ID. So a pod left on another
+   history of the source, one cut off while the source failed over, can't be
+   told apart, and may be picked for being ahead;
+3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets
+   `replica-priority` back to `100` on every pod;
+4. with Sentinels, gives the Sentinel account `SLAVEOF` and `REPLICAOF` back
+   and registers this pod with every Sentinel, replacing any other address
+   one monitors the cluster at, then checks each one names this pod.
+
+On a cluster without a password the default user gets `REPLICAOF` back
+first. If any step fails, the operation puts back what it changed: the
+Sentinels it registered forget the cluster, the Sentinel account and the
+default user lose `REPLICAOF` again, `replica-priority` goes back to `0`, and
+each pod replicates from what it did before, so the cluster stays fenced.
+Putting back is best effort: a step that fails there, such as a Sentinel or a
+pod that stopped answering, is named in the operation's log with the command
+to run by hand. Check the log of a failed promotion, and the pods' `INFO
+replication`, before you run it again.
+
+It refuses while a pod doesn't answer: that pod may have received more of the
+old source's stream than any pod that does, and it loses that part once it
+follows the new primary. Bring the pod back, or, to promote without it and
+accept that loss, add the parameter `ALLOW_UNREACHABLE_PODS: "true"`:
+
+```yaml
+  custom:
+    opsDefinitionName: falkordb-promote
+    components:
+      - componentName: falkordb
+        parameters:
+          - name: ALLOW_UNREACHABLE_PODS
+            value: "true"
+```
+
+A pod left out follows the new primary once it restarts without
+`REPLICATION_MODE`. Running it again after it succeeded
+changes nothing. Take `REPLICATION_MODE` away soon after: until then a pod
+that restarts is fenced again, and the cluster stops taking writes if that
+pod is the primary. Once it is gone, each pod that restarts asks the others
+and follows the one that runs as master, with or without Sentinels.
+
+Without Sentinels, or when every Sentinel answers and none knows the
+primary, a pod that restarts while no other pod answers goes by the role it
+last ran in, which the role probe keeps in `/data/.kb_last_role`. A Sentinel
+that doesn't answer, or rejects the password, makes the start exit instead.
+The primary takes its role back. In a component with more than one pod, a
+replica waits about a minute for another pod to answer, then exits and is
+restarted, rather than following ordinal 0,
+which may hold older data and would take the role once it starts. A pod with
+no record of its own, such as one last started by an older release of this
+addon, follows ordinal 0 as before.
+
+`REPLICAOF` stays available, so an operator can also promote a pod by hand.
+Fence the cluster first: until `REPLICATION_MODE` is taken away, a pod that
+restarts goes back to what it says, and a follower would resync from the
+source and drop the writes it took. Promote a pod with `REPLICAOF NO ONE`,
+then point the other pods at it with `REPLICAOF`; the `primary` role follows
+it. Sentinel doesn't monitor it until it is registered again, so nothing fails
+it over meanwhile. On a cluster without a password, Sentinel connects as the
+default user, so in either mode that user can't run `REPLICAOF` or `SLAVEOF`
+either: run `ACL SETUSER default +replicaof +slaveof` on every pod first, the
+one you promote and each one you point at it.
+
+With TLS, the follower checks the source's certificate against its own CA, so
+both have to share one.
+
 #### Failure detection in a sharded cluster
 
 A shard's primary can be failed over only once the other nodes have not heard

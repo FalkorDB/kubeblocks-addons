@@ -672,6 +672,15 @@ register_to_rebuilt_sentinel() {
 
 # Notice: make sure post provision action execute in redis primary pod by kbagent
 register_to_sentinel_if_needed() {
+  # Registering would let the Sentinels promote a pod of a deployment that
+  # follows a primary outside it, or point its pods back at a local primary.
+  # This still succeeds: postProvision runs here on the pod that only holds the
+  # primary role for KubeBlocks (see falkordb-role-probe.sh), and the component
+  # is not Running until it has.
+  if ! is_empty "$REPLICATION_MODE"; then
+    echo "REPLICATION_MODE is $REPLICATION_MODE: this deployment follows a primary outside it, skip register to sentinel."
+    return 0
+  fi
   if ! is_empty "$SENTINEL_COMPONENT_NAME"; then
     echo "redis sentinel component found, register to redis sentinel."
     if ! register_to_sentinel_wrapper; then

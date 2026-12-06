@@ -1,0 +1,203 @@
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsDefinition
+metadata:
+  name: falkordb-promote
+  labels:
+    {{- include "falkordb.labels" . | nindent 4 }}
+spec:
+  ## Promotes a fenced deployment (REPLICATION_MODE=fenced) to run with a
+  ## primary of its own: the pod that holds the primary role catches up with
+  ## the pod furthest ahead, runs REPLICAOF NO ONE, and the others replicate
+  ## from it; with sentinels, every sentinel monitors it again. Take
+  ## REPLICATION_MODE away afterwards. See falkordb-promote.sh.
+  componentInfos:
+    ## matches falkordb-<major>-<chartVersion>, not falkordb-sent-* or falkordb-cluster-*
+    - componentDefinitionName: ^falkordb-\d+
+  podInfoExtractors:
+    - name: promote
+      podSelector:
+        ## the pod that holds the primary role is the one promoted, so that
+        ## CURRENT_POD_IP/CURRENT_POD_HOST_IP point to it (fixed pod ip / host
+        ## network modes)
+        role: primary
+        multiPodSelectionPolicy: Any
+      env:
+        - name: CLUSTER_NAMESPACE
+          valueFrom:
+            envRef:
+              envName: CLUSTER_NAMESPACE
+        - name: REDIS_COMPONENT_NAME
+          valueFrom:
+            envRef:
+              envName: REDIS_COMPONENT_NAME
+        - name: REDIS_POD_NAME_LIST
+          valueFrom:
+            envRef:
+              envName: REDIS_POD_NAME_LIST
+        - name: REDIS_POD_FQDN_LIST
+          valueFrom:
+            envRef:
+              envName: REDIS_POD_FQDN_LIST
+        - name: REDIS_DEFAULT_PASSWORD
+          valueFrom:
+            envRef:
+              envName: REDIS_DEFAULT_PASSWORD
+        - name: REDIS_SENTINEL_USER
+          valueFrom:
+            envRef:
+              envName: REDIS_SENTINEL_USER
+        - name: REDIS_SENTINEL_PASSWORD
+          valueFrom:
+            envRef:
+              envName: REDIS_SENTINEL_PASSWORD
+        - name: SERVICE_PORT
+          valueFrom:
+            envRef:
+              envName: SERVICE_PORT
+        - name: CURRENT_POD_IP
+          valueFrom:
+            envRef:
+              envName: CURRENT_POD_IP
+        - name: CURRENT_POD_HOST_IP
+          valueFrom:
+            envRef:
+              envName: CURRENT_POD_HOST_IP
+        ## the primary the ops runs on, registered when no sentinel peer knows the master
+        - name: CURRENT_POD_NAME
+          valueFrom:
+            envRef:
+              envName: CURRENT_POD_NAME
+        ## The sentinel variables only resolve when the cluster has a sentinel
+        ## component, the rest only in the matching network mode or when the
+        ## cluster sets them. Without `optional` a missing env fails the whole
+        ## OpsRequest.
+        - name: SENTINEL_COMPONENT_NAME
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_COMPONENT_NAME
+        - name: SENTINEL_POD_NAME_LIST
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_POD_NAME_LIST
+        - name: SENTINEL_POD_FQDN_LIST
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_POD_FQDN_LIST
+        - name: SENTINEL_PASSWORD
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_PASSWORD
+        - name: SENTINEL_SERVICE_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_SERVICE_PORT
+        - name: CUSTOM_SENTINEL_MASTER_NAME
+          optional: true
+          valueFrom:
+            envRef:
+              envName: CUSTOM_SENTINEL_MASTER_NAME
+        ## the ops pod has no /data/.fixed_pod_ip_enabled, set by the start script from this env
+        - name: FIXED_POD_IP_ENABLED
+          optional: true
+          valueFrom:
+            envRef:
+              envName: FIXED_POD_IP_ENABLED
+        - name: ANNOUNCE_HOSTNAME_OVERRIDE
+          optional: true
+          valueFrom:
+            envRef:
+              envName: ANNOUNCE_HOSTNAME_OVERRIDE
+        ## only a fenced deployment can be promoted (see falkordb-start.sh)
+        - name: REPLICATION_MODE
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REPLICATION_MODE
+        - name: REDIS_CLI_TLS_CMD
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REDIS_CLI_TLS_CMD
+        - name: REDIS_ADVERTISED_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REDIS_ADVERTISED_PORT
+        - name: REDIS_LB_ADVERTISED_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REDIS_LB_ADVERTISED_PORT
+        - name: REDIS_LB_ADVERTISED_HOST
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REDIS_LB_ADVERTISED_HOST
+        - name: REDIS_HOST_NETWORK_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REDIS_HOST_NETWORK_PORT
+  parametersSchema:
+    openAPIV3Schema:
+      properties:
+        ALLOW_UNREACHABLE_PODS:
+          description: |
+            "true" promotes even when a pod doesn't answer. Such a pod may have
+            received more of the old source's stream than the pod promoted, and
+            that part is lost once it follows the new primary. By default the
+            promotion refuses while any pod doesn't answer.
+          type: string
+          enum: ["true", "false"]
+  actions:
+    - name: promote
+      ## only parameters listed here are passed to the workload as env.
+      parameters: ["ALLOW_UNREACHABLE_PODS"]
+      workload:
+        type: Pod
+        podInfoExtractorName: promote
+        ## a promotion that failed halfway is safe to run again, but by hand
+        backoffLimit: 0
+        podSpec:
+          {{- if .Values.imagePullSecrets }}
+          {{- include "falkordb.imagePullSecrets" . | nindent 10 }}
+          {{- end }}
+          containers:
+            - name: promote
+              image: {{ include "falkordb.defaultImage" . }}
+              imagePullPolicy: IfNotPresent
+              command:
+                - bash
+                - -c
+                - |
+                  set -e
+                  # the ops pod does not mount the scripts ConfigMap, so the scripts and
+                  # the common library they source are written here first.
+                  mkdir -p /scripts
+                  cat > /scripts/common.sh <<'COMMON_SH_EOF'
+                  {{- include "kblib.commons.call_func_with_retry" $ | nindent 18 }}
+                  {{- include "kblib.commons.extract_obj_ordinal" $ | nindent 18 }}
+                  {{- include "kblib.compvars.get_target_pod_fqdn_from_pod_fqdn_vars" $ | nindent 18 }}
+                  {{- include "kblib.pods.min_lexicographical_order_pod" $ | nindent 18 }}
+                  {{- include "kblib.ututils.set_xtrace_when_ut_mode_false" $ | nindent 18 }}
+                  {{- include "kblib.ututils.unset_xtrace_when_ut_mode_false" $ | nindent 18 }}
+                  {{- include "kblib.ututils.sleep_when_ut_mode_false" $ | nindent 18 }}
+                  {{- include "kblib.strings.contains" $ | nindent 18 }}
+                  {{- include "kblib.strings.is_empty" $ | nindent 18 }}
+                  {{- include "kblib.strings.equals" $ | nindent 18 }}
+                  {{- include "kblib.strings.split" $ | nindent 18 }}
+                  {{- include "kblib.envs.env_exist" $ | nindent 18 }}
+                  {{- include "kblib.envs.env_exists" $ | nindent 18 }}
+                  COMMON_SH_EOF
+                  cat > /scripts/falkordb-register-to-sentinel.sh <<'REGISTER_TO_SENTINEL_EOF'
+                  {{- .Files.Get "scripts/falkordb-register-to-sentinel.sh" | nindent 18 }}
+                  REGISTER_TO_SENTINEL_EOF
+                  cat > /scripts/falkordb-promote.sh <<'PROMOTE_EOF'
+                  {{- .Files.Get "scripts/falkordb-promote.sh" | nindent 18 }}
+                  PROMOTE_EOF
+                  bash /scripts/falkordb-promote.sh
