@@ -151,13 +151,14 @@ spec:
               pause="$(field writePauseMs)"; limit="$(field writePauseLimitMs)"
               [ "$pause" -gt 0 ] && [ "$pause" -le "$limit" ] ||
                 die "writes were paused for $pause ms, outside (0, $limit]"
-              # The candidate took over at exactly the offset every replica had
-              # reached while writes were paused: nothing was acknowledged after it.
+              # The candidate took over with everything every replica had reached
+              # while writes were paused; the old primary's replication PINGs,
+              # not paused, may add a few bytes past it, but no client write can.
               handover="$(field handoverOffset)"; second="$(field newPrimarySecondReplOffset)"
               # null when the new primary's INFO couldn't be read right after
               if [ "$second" != null ]; then
-                [ "$second" -eq $((handover + 1)) ] ||
-                  die "the new primary's history starts at $second, not one past the handover offset $handover"
+                [ "$second" -ge $((handover + 1)) ] ||
+                  die "the new primary's history starts at $second, before the handover offset $handover"
               fi
 
     - name: no acknowledged write was lost and writes stopped only briefly

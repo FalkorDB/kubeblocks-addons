@@ -697,10 +697,10 @@ failover_with_writes_paused() {
     echo "the failover request failed, but sentinel switched the primary all the same"
   fi
 
-  if ! demote_old_primary "$old_primary"; then
+  if ! demote_old_primary "$old_primary" && ! demoted_within_pause "$old_primary"; then
     outcome_reason=old-primary-not-demoted
-    # Sentinel has switched, and a pause still running is left to end on its
-    # own: the old primary takes writes again once it does.
+    # Sentinel has switched, and the pause ran out with the old primary still
+    # a master: it takes writes again until it is demoted.
     note_pause_end "$outcome_pause_deadline_ms"
     outcome_pause_expired=true
     return 1
@@ -746,6 +746,21 @@ demote_old_primary() {
   return 1
 }
 
+# After REPLICAOF did not take, Sentinel may still demote the old primary while
+# writes are paused. Returns 0 when it reports itself a replica before the
+# pause's end, so the handover went through; 1 when the pause ran out first.
+demoted_within_pause() {
+  local old_primary="$1"
+  while ! is_empty "$fence_deadline_ms" && fence_time_left; do
+    if [ "$(check_redis_role "$old_primary" "$redis_service_port" 2>/dev/null)" = "secondary" ]; then
+      echo "$old_primary was demoted while writes were paused"
+      return 0
+    fi
+    sleep_when_ut_mode_false 0.1
+  done
+  return 1
+}
+
 # A failed unpause does not fail the switchover: it only keeps writers waiting
 # until the pause ends on its own, and loses none of their writes.
 unpause_writes() {
@@ -776,8 +791,9 @@ pod_name_of() {
 }
 
 # Prints the second_repl_offset of a primary, the offset its own history starts
-# at: one past the handover offset when it took over at exactly that point.
-# Nothing when it cannot be read.
+# at: at least one past the handover offset when it had everything the replicas
+# had while writes were paused (more by the replication PINGs the old primary
+# still sends while paused). Nothing when it cannot be read.
 second_repl_offset_of() {
   local host="$1" port="$2" info
   info=$(redis_config_get "$host" "$port" "$REDIS_DEFAULT_PASSWORD" "INFO replication" 2>/dev/null) || return 0
@@ -1035,9 +1051,16 @@ switchover_with_candidate() {
     if [ $switchover_rc -eq 0 ]; then
       emit_switchover_outcome succeeded "$initial_master"
     else
-      # the handover went through, but not to the candidate
+      # The handover went through, but the candidate could not be confirmed as
+      # the primary: another replica was promoted, or no primary could be seen.
       if is_empty "$outcome_reason"; then
-        outcome_reason=candidate-not-promoted
+        local current_primary
+        if current_primary=$(check_redis_kernel_status 2>/dev/null) &&
+          [[ "$current_primary" != "$KB_SWITCHOVER_CANDIDATE_FQDN"* ]]; then
+          outcome_reason=candidate-not-promoted
+        else
+          outcome_reason=candidate-unconfirmed
+        fi
       fi
       emit_switchover_outcome failed "$initial_master"
     fi

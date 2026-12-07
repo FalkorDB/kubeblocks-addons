@@ -265,17 +265,20 @@ falkordb-switchover-outcome {"version":1,"result":"succeeded","at":"2026-12-07T1
 `writePauseMs` is how long writes were paused, never more than
 `writePauseLimitMs`, the most they could be. `handoverOffset` is the primary's
 replication offset that every replica had reached while writes were paused,
-and `newPrimarySecondReplOffset` the new primary's `second_repl_offset`, one
-more when it took over at exactly that point, or `null` when it couldn't be
-read. `pauseExpired` is true when the failover went ahead but the pause ran
+and `newPrimarySecondReplOffset` the new primary's `second_repl_offset`, or
+`null` when it couldn't be read. It is at least `handoverOffset + 1` when the
+new primary had everything the replicas had while writes were paused, and can
+be a few bytes more: the old primary still sends replication PINGs while
+writes are paused, but no client write. `pauseExpired` is true when the failover went ahead but the pause ran
 out before the old primary was demoted, so it may have taken writes that are
 lost; a run that stopped before failing over (replicas not caught up) leaves
 it false. `newPrimary` and `newPrimaryAddress` are there whenever Sentinel
 switched the primary, even in a failed run. A failed run has
 `"result":"failed"` and a `reason`: `replicas-not-caught-up`,
-`sentinel-did-not-switch`, `old-primary-not-demoted`, or
-`candidate-not-promoted` (Sentinel promoted another replica than the
-candidate).
+`sentinel-did-not-switch`, `old-primary-not-demoted` (the pause ran out before
+the old primary became a replica), `candidate-not-promoted` (another replica
+is the primary) or `candidate-unconfirmed` (the switch happened, but no pod
+could be confirmed as the primary afterwards).
 
 #### Default password
 

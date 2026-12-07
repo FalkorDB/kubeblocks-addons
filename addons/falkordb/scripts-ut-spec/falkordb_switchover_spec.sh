@@ -961,6 +961,22 @@ master_host:redis-master"
         The output should include '"reason":"old-primary-not-demoted"}'
       End
 
+      It "takes a handover as done when sentinel demotes the old primary while writes are still paused"
+        # REPLICAOF does not take, but sentinel demotes it on the fourth look;
+        # the role is read in a subshell, so the looks are counted in a file
+        looks_file="${SHELLSPEC_TMPBASE:-/tmp}/role-looks"
+        : > "$looks_file"
+        check_redis_role() {
+          if [ "$1" = "redis2" ]; then echo "primary"; return; fi
+          echo x >> "$looks_file"
+          if [ "$(wc -l < "$looks_file")" -ge 4 ]; then echo "secondary"; else echo "primary"; fi
+        }
+        When call handed_over
+        The output should include '"result":"succeeded"'
+        The output should include '"pauseExpired":false'
+        The output should not include '"reason"'
+      End
+
       It "records a pause that ran out while the old primary was being demoted"
         # sentinel reports the switch 100 ms before the pause ends, and the
         # demotion takes 300 ms
@@ -1055,6 +1071,25 @@ master_host:redis-master"
           # named by its address, not as the candidate
           The output should include '"newPrimary":"redis3","newPrimaryAddress":"redis3:6379"'
           The output should include '"reason":"candidate-not-promoted"}'
+        End
+
+        It "records a candidate it could not confirm as the primary, when no primary can be seen"
+          KB_SWITCHOVER_CANDIDATE_FQDN=redis2
+          check_redis_role() { case "$1" in redis2) echo "secondary" ;; *) echo "primary" ;; esac; }
+          # the old primary before the run; no primary at all once it switched
+          check_redis_kernel_status() { [ -z "$switched" ] && echo "redis1"; }
+          set_redis_priorities() { :; }
+          recover_redis_priorities() { :; }
+          failover_with_writes_paused() {
+            switched=1
+            outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800
+            new_primary_host=redis2; new_primary_port=6379
+          }
+          check_switchover_result() { return 1; }
+          with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
+          When call with_candidate
+          The output should include '"result":"failed"'
+          The output should include '"reason":"candidate-unconfirmed"}'
         End
 
         It "records a switchover with no candidate"
