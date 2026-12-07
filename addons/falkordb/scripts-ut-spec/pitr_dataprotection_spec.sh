@@ -862,6 +862,18 @@ SET a 1"
       The result of function datasafed_pulls should equal 0
     End
 
+    It "keeps the placeholder when it cannot record the restore"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      mkdir -p "$DATA_DIR/.kb-data-protection-done.tmp"
+      When run run_restore
+      The status should be failure
+      The output should include "ERROR: Failed to record the restore in $DATA_DIR/.kb-data-protection-done"
+      The output should not include "Restore complete."
+      The path "$DATA_DIR/.kb-data-protection-done" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
+    End
+
     It "refuses a data directory restored to another restore time"
       prepare_remote_archive
       export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
@@ -869,7 +881,7 @@ SET a 1"
       export DP_RESTORE_TIME=restore-at-1200
       When run run_restore
       The status should be failure
-      The output should include "is not empty!"
+      The output should include "ERROR: $DATA_DIR holds a restore of fdb-aof restore-at-1500, not fdb-aof restore-at-1200"
       The result of function datasafed_pulls should equal 0
     End
   End

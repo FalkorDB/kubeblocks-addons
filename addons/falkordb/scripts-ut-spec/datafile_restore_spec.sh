@@ -179,8 +179,27 @@ EOF
       export DP_BACKUP_NAME=fdb-backup-2
       When run run_restore
       The status should be failure
-      The output should include "is not empty!"
+      The output should equal "$DATA_DIR holds a restore of fdb-backup, not fdb-backup-2"
       The result of function datasafed_pulls should equal 0
+    End
+
+    It "refuses another backup's restore even with its placeholder left behind"
+      restore_once
+      touch "$DATA_DIR/.kb-data-protection"
+      export DP_BACKUP_NAME=fdb-backup-2
+      When run run_restore
+      The status should be failure
+      The output should equal "$DATA_DIR holds a restore of fdb-backup, not fdb-backup-2"
+      The result of function datasafed_pulls should equal 0
+    End
+
+    It "keeps the placeholder when it cannot record the restore"
+      mkdir -p "$DATA_DIR/.kb-data-protection-done.tmp"
+      When run run_restore
+      The status should be failure
+      The output should include "Failed to record the restore in $DATA_DIR/.kb-data-protection-done"
+      The path "$DATA_DIR/.kb-data-protection-done" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
     End
 
     It "keeps the record under .restore_keys when it restores keys"
@@ -237,7 +256,7 @@ EOF
       export DP_BACKUP_NAME=fdb-backup-2
       When run run_restore_cluster_users
       The status should be failure
-      The output should include "is not empty!"
+      The output should equal "$DATA_DIR holds a restore of fdb-backup, not fdb-backup-2"
       The result of function datasafed_pulls should equal 0
     End
   End

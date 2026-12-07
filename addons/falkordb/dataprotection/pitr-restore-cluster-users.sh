@@ -23,6 +23,12 @@ if [ -f "${done_file}" ] && [ "$(cat "${done_file}")" == "${restore_id}" ]; then
   sync
   exit 0
 fi
+# another restore's record, with its placeholder left by a kill, would let this
+# restore past the guard below and leave a volume whose record names the other
+if [ -f "${done_file}" ]; then
+  DP_error_log "${DATA_DIR} holds a restore of $(cat "${done_file}"), not ${restore_id}"
+  exit 1
+fi
 res=$(find ${DATA_DIR} -type f)
 if [ -n "${res}" ] && [ ! -f ${data_protection_file} ]; then
   DP_error_log "${DATA_DIR} is not empty! Please make sure that the directory is empty before restoring the backup."
