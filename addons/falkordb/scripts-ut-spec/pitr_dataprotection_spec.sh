@@ -363,6 +363,14 @@ EOF
     (cd "$work_dir/archive" && tar -cf "$STUB_REMOTE/1000.1.tar.zst" .)
   }
 
+  # Mostly one big file, so that half of it stops inside a member: tar pads a
+  # small archive with zeros, and its first half would hold every member.
+  prepare_big_remote_archive() {
+    write_backup_tree "$work_dir/archive"
+    head -c 65536 /dev/zero | tr '\0' 'x' > "$work_dir/archive/appendonlydir/big.rdb"
+    (cd "$work_dir/archive" && tar -cf "$STUB_REMOTE/1000.1.tar.zst" .)
+  }
+
   # pitr-backup.sh names the tar members without a ./ prefix
   prepare_remote_archive_as_backed_up() {
     write_backup_tree "$work_dir/archive"
@@ -817,8 +825,20 @@ file appendonly.aof.1.base.rdb seq 1 type b"
 SET a 1"
     End
 
+    It "does not record a restore cut short part way through the archive"
+      prepare_big_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      export STUB_RANGE_PULLS="$work_dir/range-pulls"
+      echo "/1000.1.tar.zst partial" > "$STUB_RANGE_PULLS"
+      When run run_restore
+      The status should be failure
+      The output should include "ERROR: Failed to pull or extract 1000.1.tar.zst"
+      The path "$DATA_DIR/.kb-data-protection-done" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
+    End
+
     It "restores again when retried after it was cut short part way through"
-      prepare_remote_archive
+      prepare_big_remote_archive
       export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
       export STUB_RANGE_PULLS="$work_dir/range-pulls"
       echo "/1000.1.tar.zst partial" > "$STUB_RANGE_PULLS"

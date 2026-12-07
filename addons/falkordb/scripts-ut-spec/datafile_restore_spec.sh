@@ -59,7 +59,9 @@ EOF
     # The backup.sh tar of a replication pod, which the stub serves undecoded.
     mkdir -p "$work_dir/backup/appendonlydir"
     echo "rdb" > "$work_dir/backup/dump.rdb"
-    head -c 8192 /dev/zero | tr '\0' 'x' > "$work_dir/backup/temp-big.rdb"
+    # mostly one big file, so that half the archive stops inside a member:
+    # tar pads a small archive with zeros, and its first half would hold them all
+    head -c 65536 /dev/zero | tr '\0' 'x' > "$work_dir/backup/temp-big.rdb"
     echo "aof" > "$work_dir/backup/appendonlydir/appendonly.aof.1.base.rdb"
     echo "user default on nopass ~* +@all" > "$work_dir/backup/users.acl"
     (cd "$work_dir/backup" && tar -cf "$STUB_REMOTE/fdb-backup.tar.zst" ./)
@@ -140,7 +142,7 @@ EOF
       The output should include "dump.rdb"
       The result of function datasafed_pulls should equal 1
       The contents of file "$DATA_DIR/dump.rdb" should equal "rdb"
-      The result of function big_file_size should equal 8192
+      The result of function big_file_size should equal 65536
       The contents of file "$DATA_DIR/.kb-data-protection-done" should equal "fdb-backup"
       The path "$DATA_DIR/.kb-data-protection" should not be exist
     End
