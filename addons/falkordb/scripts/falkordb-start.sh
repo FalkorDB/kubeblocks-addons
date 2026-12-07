@@ -856,6 +856,9 @@ redis_data_dir_has_persisted_data() {
       .fixed_pod_ip_enabled) ;;
       # written by falkordb-role-probe.sh once the server runs
       .kb_last_role|.kb_last_role.tmp) ;;
+      # a finished restore's record, not data: the sharded restore writes it
+      # next to users.acl alone, before its data is loaded
+      .kb-data-protection-done|.kb-data-protection-done.tmp) ;;
       # created by mkfs at the root of a fresh ext* volume
       lost+found) ;;
       *)

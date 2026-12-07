@@ -1328,6 +1328,8 @@ Describe "FalkorDB Start Bash Script Tests"
         mkdir -p "$redis_data_dir/lost+found"
         echo "user default on" > "$redis_data_dir/users.acl"
         echo "" > "$redis_data_dir/.fixed_pod_ip_enabled"
+        # a finished restore's record, which the sharded restore leaves next to users.acl alone
+        echo "fdb-backup" > "$redis_data_dir/.kb-data-protection-done"
       }
       Before "setup"
 
