@@ -882,9 +882,11 @@ master_host:redis-master"
         The output should not include '"reason"'
       End
 
+      # emits the outcome of a handover, with the line in the output
+      emitted() { failover_with_writes_paused redis1 >/dev/null 2>&1; emit_switchover_outcome succeeded redis1; }
+
       It "prints the line in the action's output too"
-        failover_with_writes_paused redis1 >/dev/null 2>&1
-        When call emit_switchover_outcome succeeded redis1
+        When call emitted
         The stdout should start with 'falkordb-switchover-outcome {'
       End
 
@@ -974,9 +976,8 @@ master_host:redis-master"
       End
 
       It "still succeeds when the container's log cannot be written"
-        failover_with_writes_paused redis1 >/dev/null 2>&1
         switchover_outcome_log="${SHELLSPEC_TMPBASE:-/tmp}/no-such-dir/outcome.log"
-        When call emit_switchover_outcome succeeded redis1
+        When call emitted
         The status should be success
         The stdout should start with 'falkordb-switchover-outcome {'
         The stderr should include "could not write the outcome to"
