@@ -251,6 +251,15 @@ EOF
       The path "$DATA_DIR/.kb-data-protection" should not be exist
     End
 
+    It "keeps the placeholder when it cannot record the restore"
+      mkdir -p "$DATA_DIR/.kb-data-protection-done.tmp"
+      When run run_restore_cluster_users
+      The status should be failure
+      The output should include "Failed to record the restore in $DATA_DIR/.kb-data-protection-done"
+      The path "$DATA_DIR/.kb-data-protection-done" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
+    End
+
     It "refuses a data directory restored from another backup"
       restore_cluster_users_once
       export DP_BACKUP_NAME=fdb-backup-2

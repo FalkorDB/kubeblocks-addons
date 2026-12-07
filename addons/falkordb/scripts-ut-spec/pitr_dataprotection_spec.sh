@@ -1195,6 +1195,18 @@ SET a 1"
       The result of function datasafed_pulls should equal 0
       The contents of file "$DATA_DIR/.kb-data-protection-done" should equal "fdb-aof restore-at-1500"
     End
+
+    It "refuses another restore time even with its placeholder left behind"
+      prepare_remote_archive_as_backed_up
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_cluster_users_once
+      touch "$DATA_DIR/.kb-data-protection"
+      export DP_RESTORE_TIME=restore-at-1200
+      When run run_restore_cluster_users
+      The status should be failure
+      The output should include "ERROR: $DATA_DIR holds a restore of fdb-aof restore-at-1500, not fdb-aof restore-at-1200"
+      The result of function datasafed_pulls should equal 0
+    End
   End
 
   Describe "pitr-restore-cluster-data.sh"
