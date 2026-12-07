@@ -954,9 +954,43 @@ master_host:redis-master"
         }
         When call not_demoted
         The output should include '"result":"failed"'
-        # writes stay paused until the pause ends on its own
-        The output should include '"writePauseMs":5000'
+        # Sentinel switched, so the failed record names the new primary
+        The output should include '"newPrimary":"redis2","newPrimaryAddress":"redis2:6379"'
+        # writes stay paused until the pause ends on its own, then it takes writes again
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
         The output should include '"reason":"old-primary-not-demoted"}'
+      End
+
+      It "records a pause that ran out while the old primary was being demoted"
+        # sentinel reports the switch 100 ms before the pause ends, and the
+        # demotion takes 300 ms
+        wait_for_sentinel_to_switch_master() {
+          fake_now_ms=$(($2 - 100)); new_primary_host=redis2; new_primary_port=6379
+        }
+        execute_sub_command() {
+          [[ "$4" == REPLICAOF* ]] && fake_now_ms=$((fake_now_ms + 300))
+          echo "cmd $1: $4"
+        }
+        When call handed_over
+        The output should include '"result":"succeeded"'
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
+      End
+
+      It "records the pause's end, not the unpause's, when the unpause fails"
+        execute_sub_command() { [ "$4" != "CLIENT UNPAUSE" ]; }
+        When call handed_over
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":false'
+      End
+
+      It "records no longer a pause than its limit when the replica scan outlasts it"
+        replicas_caught_up() { fake_now_ms=$((fake_now_ms + 6000)); return 0; }
+        aborted() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1 || emit_switchover_outcome failed redis1 >/dev/null
+          outcome_log
+        }
+        When call aborted
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":false'
+        The output should include '"reason":"replicas-not-caught-up"}'
       End
 
       It "records nothing for a run that did not pause writes"
@@ -1009,11 +1043,18 @@ master_host:redis-master"
           check_redis_kernel_status() { echo "redis1"; }
           set_redis_priorities() { :; }
           recover_redis_priorities() { :; }
-          failover_with_writes_paused() { outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800; }
+          # sentinel promoted another replica than the candidate
+          failover_with_writes_paused() {
+            outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800
+            new_primary_host=redis3; new_primary_port=6379
+          }
           check_switchover_result() { return 1; }
           with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
           When call with_candidate
           The output should include '"result":"failed"'
+          # named by its address, not as the candidate
+          The output should include '"newPrimary":"redis3","newPrimaryAddress":"redis3:6379"'
+          The output should include '"reason":"candidate-not-promoted"}'
         End
 
         It "records a switchover with no candidate"

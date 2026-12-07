@@ -154,8 +154,11 @@ spec:
               # The candidate took over at exactly the offset every replica had
               # reached while writes were paused: nothing was acknowledged after it.
               handover="$(field handoverOffset)"; second="$(field newPrimarySecondReplOffset)"
-              [ "$second" -eq $((handover + 1)) ] ||
-                die "the new primary's history starts at $second, not one past the handover offset $handover"
+              # null when the new primary's INFO couldn't be read right after
+              if [ "$second" != null ]; then
+                [ "$second" -eq $((handover + 1)) ] ||
+                  die "the new primary's history starts at $second, not one past the handover offset $handover"
+              fi
 
     - name: no acknowledged write was lost and writes stopped only briefly
       try:

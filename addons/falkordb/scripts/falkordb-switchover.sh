@@ -50,11 +50,13 @@ failover_watch_seconds=$(( (sentinel_failover_timeout_ms + 999) / 1000 + 15 ))
 new_primary_host=""
 new_primary_port=""
 # What a run that paused writes did, for the outcome line (emit_switchover_outcome):
-# when the pause began and ended (ms since the epoch), the old primary's
-# replication offset every replica had reached while writes were paused (the
-# handover offset), whether the pause ran out before the old primary was
-# demoted, and why the run stopped short.
+# when the pause began, when it was due to end and when it ended (ms since the
+# epoch), the old primary's replication offset every replica had reached while
+# writes were paused (the handover offset), whether Sentinel switched the
+# primary but the pause ran out before the old primary was demoted, and why the
+# run stopped short.
 outcome_pause_started_ms=""
+outcome_pause_deadline_ms=""
 outcome_pause_ended_ms=""
 outcome_handover_offset=""
 outcome_pause_expired=false
@@ -644,6 +646,7 @@ failover_with_writes_paused() {
   fi
   outcome_pause_started_ms=$pause_started_ms
   fence_deadline_ms=$((pause_started_ms + write_pause_ms))
+  outcome_pause_deadline_ms=$fence_deadline_ms
   echo "writes paused on $old_primary for $write_pause_ms ms, sentinel's down-after-milliseconds"
 
   while fence_time_left; do
@@ -696,14 +699,33 @@ failover_with_writes_paused() {
 
   if ! demote_old_primary "$old_primary"; then
     outcome_reason=old-primary-not-demoted
-    # a pause still running is left to end on its own
-    if is_empty "$outcome_pause_ended_ms"; then
-      outcome_pause_ended_ms=$fence_deadline_ms
-    fi
+    # Sentinel has switched, and a pause still running is left to end on its
+    # own: the old primary takes writes again once it does.
+    note_pause_end "$outcome_pause_deadline_ms"
+    outcome_pause_expired=true
     return 1
+  fi
+  # Sentinel may have reported the switch just before the pause's end, and the
+  # demotion finished after it: the old primary took writes in between.
+  if is_empty "$outcome_pause_ended_ms" && [ "$(now_ms)" -ge "$outcome_pause_deadline_ms" ]; then
+    note_pause_end "$outcome_pause_deadline_ms"
+    outcome_pause_expired=true
   fi
   unpause_writes "$old_primary"
   return 0
+}
+
+# usage: note_pause_end <ms>
+# Records when writes stopped being paused, unless that is known already: the
+# time given, or the pause's deadline when that came first, as the pause ends
+# on its own then.
+note_pause_end() {
+  local ended="$1"
+  is_empty "$outcome_pause_ended_ms" || return 0
+  if ! is_empty "$outcome_pause_deadline_ms" && { is_empty "$ended" || [ "$ended" -gt "$outcome_pause_deadline_ms" ]; }; then
+    ended=$outcome_pause_deadline_ms
+  fi
+  outcome_pause_ended_ms=$ended
 }
 
 # Makes the old primary a replica of the new one. Unpausing a primary that is
@@ -728,13 +750,13 @@ demote_old_primary() {
 # until the pause ends on its own, and loses none of their writes.
 unpause_writes() {
   local primary_fqdn="$1"
-  if is_empty "$outcome_pause_ended_ms"; then
-    outcome_pause_ended_ms=$(now_ms)
-  fi
   fence_deadline_ms=""
   if execute_sub_command "$primary_fqdn" "$redis_service_port" "$REDIS_DEFAULT_PASSWORD" "CLIENT UNPAUSE"; then
+    note_pause_end "$(now_ms)"
     echo "writes unpaused on $primary_fqdn"
   else
+    # writers wait until the pause ends on its own
+    note_pause_end "$outcome_pause_deadline_ms"
     echo "Warning: failed to unpause writes on $primary_fqdn, the pause ends after $write_pause_ms ms" >&2
   fi
 }
@@ -781,11 +803,13 @@ emit_switchover_outcome() {
   if ! is_empty "$outcome_pause_ended_ms"; then
     pause_ms=$((outcome_pause_ended_ms - outcome_pause_started_ms))
   fi
-  if [ "$result" = succeeded ] && ! is_empty "$new_primary_host"; then
+  # Sentinel may have switched even when the run failed after it (the old
+  # primary not demoted, another replica promoted than the candidate).
+  if ! is_empty "$new_primary_host"; then
     new_address="$new_primary_host:$new_primary_port"
-    # Sentinel may know the new primary by its IP; a switchover to a candidate
-    # has checked that the candidate is the new primary.
-    if ! is_empty "${KB_SWITCHOVER_CANDIDATE_FQDN:-}"; then
+    # Sentinel may know the new primary by its IP; a successful switchover to a
+    # candidate has checked that the candidate is the new primary.
+    if [ "$result" = succeeded ] && ! is_empty "${KB_SWITCHOVER_CANDIDATE_FQDN:-}"; then
       new_primary=$(pod_name_of "$KB_SWITCHOVER_CANDIDATE_FQDN")
     else
       new_primary=$(pod_name_of "$new_primary_host")
@@ -1011,6 +1035,10 @@ switchover_with_candidate() {
     if [ $switchover_rc -eq 0 ]; then
       emit_switchover_outcome succeeded "$initial_master"
     else
+      # the handover went through, but not to the candidate
+      if is_empty "$outcome_reason"; then
+        outcome_reason=candidate-not-promoted
+      fi
       emit_switchover_outcome failed "$initial_master"
     fi
   fi
