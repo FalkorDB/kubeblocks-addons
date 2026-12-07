@@ -850,6 +850,359 @@ master_host:redis-master"
       End
     End
 
+    Context "the switchover outcome"
+      execute_sub_command() { echo "cmd $1: $4"; return 0; }
+      get_sentinel_master_addr() {
+        if [ -n "$failover_started" ]; then echo "redis2 6379"; else echo "redis1 6379"; fi
+      }
+      # sentinel switches 1.5 s after it is asked to
+      execute_sentinel_failover() { failover_started=true; fake_now_ms=$((fake_now_ms + 1500)); return 0; }
+      replicas_caught_up() { outcome_handover_offset=4242; return 0; }
+      get_sentinel_down_after_ms() { echo 5000; }
+      get_sentinel_failover_timeout_ms() { echo 60000; }
+      check_redis_role() { if [ "$1" = "redis2" ]; then echo "primary"; else echo "secondary"; fi; }
+      # the new primary's INFO replication
+      redis_config_get() { printf 'role:master\r\nsecond_repl_offset:4243\r\n'; }
+      outcome_log() { cat "$switchover_outcome_log"; }
+      Before 'failover_started=""; switchover_outcome_log="${SHELLSPEC_TMPBASE:-/tmp}/switchover-outcome.log"; : > "$switchover_outcome_log"'
+      After 'rm -f "$switchover_outcome_log"'
+
+      handed_over() {
+        failover_with_writes_paused redis1 >/dev/null 2>&1 && emit_switchover_outcome succeeded redis1 >/dev/null
+        outcome_log
+      }
+
+      It "records the old and new primary, the pause and the offsets of a handover"
+        When call handed_over
+        The status should be success
+        The output should start with 'falkordb-switchover-outcome {"version":1,"result":"succeeded","at":"'
+        The output should include '"oldPrimary":"redis1","newPrimary":"redis2","newPrimaryAddress":"redis2:6379"'
+        The output should include '"writePauseMs":1500,"writePauseLimitMs":5000,"pauseExpired":false'
+        The output should include '"handoverOffset":4242,"newPrimarySecondReplOffset":4243}'
+        The output should not include '"reason"'
+      End
+
+      # emits the outcome of a handover, with the line in the output
+      emitted() { failover_with_writes_paused redis1 >/dev/null 2>&1; emit_switchover_outcome succeeded redis1; }
+
+      It "prints the line in the action's output too"
+        When call emitted
+        The stdout should start with 'falkordb-switchover-outcome {'
+      End
+
+      It "names pods by their pod name rather than their FQDN"
+        REDIS_POD_FQDN_LIST="redis1.headless.ns.svc,redis2.headless.ns.svc,redis3.headless.ns.svc"
+        get_sentinel_master_addr() {
+          if [ -n "$failover_started" ]; then echo "redis2.headless.ns.svc 6379"; else echo "redis1.headless.ns.svc 6379"; fi
+        }
+        check_redis_role() { if [ "$1" = "redis2.headless.ns.svc" ]; then echo "primary"; else echo "secondary"; fi; }
+        named() {
+          failover_with_writes_paused redis1.headless.ns.svc >/dev/null 2>&1 &&
+            emit_switchover_outcome succeeded redis1.headless.ns.svc >/dev/null
+          outcome_log
+        }
+        When call named
+        The output should include '"oldPrimary":"redis1","newPrimary":"redis2","newPrimaryAddress":"redis2.headless.ns.svc:6379"'
+      End
+
+      It "records an aborted handover, with no handover offset, when the replicas do not catch up"
+        replicas_caught_up() { return 1; }
+        aborted() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1 || emit_switchover_outcome failed redis1 >/dev/null
+          outcome_log
+        }
+        When call aborted
+        The output should include '"result":"failed"'
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":false,"handoverOffset":null'
+        The output should include '"reason":"replicas-not-caught-up"}'
+        The output should not include '"newPrimary"'
+      End
+
+      It "records a pause that ran out before the old primary was demoted"
+        waits=0
+        wait_for_sentinel_to_switch_master() {
+          waits=$((waits + 1))
+          if [ "$waits" -eq 1 ]; then fake_now_ms=$2; return 1; fi
+          fake_now_ms=$((fake_now_ms + 2000))
+          new_primary_host=redis2; new_primary_port=6379
+        }
+        late() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1 && emit_switchover_outcome succeeded redis1 >/dev/null
+          outcome_log
+        }
+        When call late
+        The output should include '"result":"succeeded"'
+        # the pause ended when it ran out, not when the old primary was demoted
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
+      End
+
+      It "records a handover whose old primary could not be demoted"
+        check_redis_role() { echo "primary"; }
+        not_demoted() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1 || emit_switchover_outcome failed redis1 >/dev/null
+          outcome_log
+        }
+        When call not_demoted
+        The output should include '"result":"failed"'
+        # Sentinel switched, so the failed record names the new primary
+        The output should include '"newPrimary":"redis2","newPrimaryAddress":"redis2:6379"'
+        # writes stay paused until the pause ends on its own, then it takes writes again
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
+        The output should include '"reason":"old-primary-not-demoted"}'
+      End
+
+      It "takes a handover as done when sentinel demotes the old primary while writes are still paused"
+        # REPLICAOF does not take, but sentinel demotes it on the fourth look;
+        # the role is read in a subshell, so the looks are counted in a file
+        looks_file="${SHELLSPEC_TMPBASE:-/tmp}/role-looks"
+        : > "$looks_file"
+        check_redis_role() {
+          if [ "$1" = "redis2" ]; then echo "primary"; return; fi
+          echo x >> "$looks_file"
+          if [ "$(wc -l < "$looks_file")" -ge 4 ]; then echo "secondary"; else echo "primary"; fi
+        }
+        When call handed_over
+        The output should include '"result":"succeeded"'
+        The output should include '"pauseExpired":false'
+        The output should not include '"reason"'
+      End
+
+      It "records a pause that ran out while the old primary was being demoted"
+        # sentinel reports the switch 100 ms before the pause ends, and the
+        # demotion takes 300 ms
+        wait_for_sentinel_to_switch_master() {
+          fake_now_ms=$(($2 - 100)); new_primary_host=redis2; new_primary_port=6379
+        }
+        execute_sub_command() {
+          [[ "$4" == REPLICAOF* ]] && fake_now_ms=$((fake_now_ms + 300))
+          echo "cmd $1: $4"
+        }
+        When call handed_over
+        The output should include '"result":"succeeded"'
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
+      End
+
+      It "takes the old primary as demoted when it was seen to be a replica, not when the run got to it"
+        # seen to be a replica 100 ms before the pause ends; the run resumes after it
+        demote_old_primary() { outcome_demoted_ms=$((outcome_pause_deadline_ms - 100)); fake_now_ms=$((outcome_pause_deadline_ms + 500)); }
+        When call handed_over
+        The output should include '"result":"succeeded"'
+        The output should include '"pauseExpired":false'
+      End
+
+      Context "when the run is stopped while writes are paused"
+        # the preStop hand-over's timeout sends SIGTERM to the run
+        stopped() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1
+          echo "not reached"
+        }
+
+        It "records the run as interrupted, and leaves writes paused, when it is stopped before the old primary is demoted"
+          execute_sub_command() {
+            [[ "$4" == REPLICAOF* ]] && kill -TERM "$BASHPID"
+            echo "cmd $1: $4" >> "${SHELLSPEC_TMPBASE:-/tmp}/stopped-cmds"
+          }
+          # neither REPLICAOF nor sentinel demotes the old primary
+          check_redis_role() { echo "primary"; }
+          : > "${SHELLSPEC_TMPBASE:-/tmp}/stopped-cmds"
+          When run stopped
+          The status should eq 143
+          The output should eq ""
+          The contents of file "$switchover_outcome_log" should start with 'falkordb-switchover-outcome {"version":1,"result":"failed"'
+          The contents of file "$switchover_outcome_log" should include '"oldPrimary":"redis1","newPrimary":"redis2"'
+          # Sentinel was asked to fail over and the old primary is not yet a replica
+          The contents of file "$switchover_outcome_log" should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
+          The contents of file "$switchover_outcome_log" should include '"reason":"interrupted"}'
+          The contents of file "${SHELLSPEC_TMPBASE:-/tmp}/stopped-cmds" should not include "CLIENT UNPAUSE"
+        End
+
+        It "does not take writes as at risk when it is stopped before sentinel is asked to fail over"
+          replicas_caught_up() { kill -TERM "$BASHPID"; return 1; }
+          When run stopped
+          The status should eq 143
+          The output should eq ""
+          The contents of file "$switchover_outcome_log" should include '"pauseExpired":false'
+          The contents of file "$switchover_outcome_log" should include '"reason":"interrupted"}'
+          The contents of file "$switchover_outcome_log" should not include '"newPrimary"'
+        End
+
+        It "records nothing more when it is stopped after the outcome line went out"
+          emitted_then_stopped() {
+            failover_with_writes_paused redis1 >/dev/null 2>&1
+            emit_switchover_outcome succeeded redis1 >/dev/null
+            kill -TERM "$BASHPID"
+            echo "not reached"
+          }
+          When run emitted_then_stopped
+          The status should eq 143
+          The output should eq ""
+          The contents of file "$switchover_outcome_log" should include '"result":"succeeded"'
+          The contents of file "$switchover_outcome_log" should not include '"interrupted"'
+        End
+      End
+
+      It "records the pause's end, not the unpause's, when the unpause fails"
+        execute_sub_command() { [ "$4" != "CLIENT UNPAUSE" ]; }
+        When call handed_over
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":false'
+      End
+
+      It "records no longer a pause than its limit when the replica scan outlasts it"
+        replicas_caught_up() { fake_now_ms=$((fake_now_ms + 6000)); return 0; }
+        aborted() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1 || emit_switchover_outcome failed redis1 >/dev/null
+          outcome_log
+        }
+        When call aborted
+        The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":false'
+        The output should include '"reason":"replicas-not-caught-up"}'
+      End
+
+      It "records nothing for a run that did not pause writes"
+        execute_sub_command() { return 1; }
+        not_paused() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1 || emit_switchover_outcome failed redis1
+          outcome_log
+        }
+        When call not_paused
+        The output should eq ""
+      End
+
+      It "writes null when the new primary's second_repl_offset cannot be read"
+        redis_config_get() { return 1; }
+        When call handed_over
+        The output should include '"newPrimarySecondReplOffset":null}'
+      End
+
+      It "still succeeds when the container's log cannot be written"
+        switchover_outcome_log="${SHELLSPEC_TMPBASE:-/tmp}/no-such-dir/outcome.log"
+        When call emitted
+        The status should be success
+        The stdout should start with 'falkordb-switchover-outcome {'
+        The stderr should include "could not write the outcome to"
+      End
+
+      Context "from a switchover"
+        Before 'restore_configured_priorities() { :; }; restore_unread_priorities() { :; }'
+        It "records a switchover to a candidate once its result is checked"
+          KB_SWITCHOVER_CANDIDATE_FQDN=redis2
+          check_redis_role() { case "$1" in redis2) echo "${candidate_role:-secondary}" ;; *) echo "primary" ;; esac; }
+          check_redis_kernel_status() { echo "redis1"; }
+          set_redis_priorities() { :; }
+          recover_redis_priorities() { :; }
+          failover_with_writes_paused() {
+            outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800; write_pause_ms=5000
+            outcome_handover_offset=77; new_primary_host=redis2; new_primary_port=6379
+          }
+          check_switchover_result() { :; }
+          with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
+          When call with_candidate
+          The output should include '"result":"succeeded"'
+          The output should include '"oldPrimary":"redis1","newPrimary":"redis2"'
+          The output should include '"writePauseMs":800'
+        End
+
+        Context "with the new primary sentinel reported other than the candidate it confirmed"
+          Before 'KB_SWITCHOVER_CANDIDATE_FQDN=redis2.headless.ns.svc; REDIS_POD_FQDN_LIST="redis1.headless.ns.svc,redis2.headless.ns.svc,redis3.headless.ns.svc"'
+          check_redis_role() { case "$1" in redis2*) echo "secondary" ;; *) echo "primary" ;; esac; }
+          check_redis_kernel_status() { echo "redis1.headless.ns.svc"; }
+          set_redis_priorities() { :; }
+          recover_redis_priorities() { :; }
+          check_switchover_result() { :; }
+          # each pod's own second_repl_offset
+          redis_config_get() {
+            case "$1" in redis2*) printf 'second_repl_offset:78\r\n' ;; *) printf 'second_repl_offset:999\r\n' ;; esac
+          }
+          with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
+
+          It "names the candidate by its pod, its address and its offset, though sentinel knew it by its IP"
+            failover_with_writes_paused() {
+              outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800; outcome_handover_offset=77
+              new_primary_host=10.0.0.2; new_primary_port=6379
+            }
+            When call with_candidate
+            The output should include '"newPrimary":"redis2","newPrimaryAddress":"redis2.headless.ns.svc:6379"'
+            The output should include '"newPrimarySecondReplOffset":78'
+          End
+
+          It "names the candidate throughout when sentinel first named another replica"
+            failover_with_writes_paused() {
+              outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800; outcome_handover_offset=77
+              new_primary_host=redis3.headless.ns.svc; new_primary_port=6379
+            }
+            When call with_candidate
+            The output should include '"newPrimary":"redis2","newPrimaryAddress":"redis2.headless.ns.svc:6379"'
+            The output should include '"newPrimarySecondReplOffset":78'
+            The output should not include 'redis3'
+          End
+        End
+
+        It "records a switchover to a candidate that did not take over as failed"
+          KB_SWITCHOVER_CANDIDATE_FQDN=redis2
+          check_redis_role() { case "$1" in redis2) echo "secondary" ;; *) echo "primary" ;; esac; }
+          set_redis_priorities() { :; }
+          recover_redis_priorities() { :; }
+          # sentinel first reported redis3; redis4 is the primary in the end
+          check_redis_kernel_status() { if [ -n "$switched" ]; then echo "redis4"; else echo "redis1"; fi; }
+          failover_with_writes_paused() {
+            switched=1
+            outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800
+            new_primary_host=redis3; new_primary_port=6380
+          }
+          check_switchover_result() { return 1; }
+          with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
+          When call with_candidate
+          The output should include '"result":"failed"'
+          # the primary seen at the end, not the candidate nor sentinel's first report
+          The output should include '"newPrimary":"redis4","newPrimaryAddress":"redis4:6379"'
+          The output should include '"reason":"candidate-not-promoted"}'
+        End
+
+        It "records a candidate it could not confirm as the primary, when no primary can be seen"
+          KB_SWITCHOVER_CANDIDATE_FQDN=redis2
+          check_redis_role() { case "$1" in redis2) echo "secondary" ;; *) echo "primary" ;; esac; }
+          # the old primary before the run; no primary at all once it switched
+          check_redis_kernel_status() { [ -z "$switched" ] && echo "redis1"; }
+          set_redis_priorities() { :; }
+          recover_redis_priorities() { :; }
+          failover_with_writes_paused() {
+            switched=1
+            outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800
+            new_primary_host=redis2; new_primary_port=6379
+          }
+          check_switchover_result() { return 1; }
+          with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
+          When call with_candidate
+          The output should include '"result":"failed"'
+          The output should include '"reason":"candidate-unconfirmed"}'
+        End
+
+        It "records a switchover with no candidate"
+          KB_SWITCHOVER_CANDIDATE_FQDN=""
+          check_redis_kernel_status() { echo "redis1"; }
+          failover_with_writes_paused() {
+            outcome_pause_started_ms=1000; outcome_pause_ended_ms=1250
+            new_primary_host=redis3; new_primary_port=6379
+          }
+          without_candidate() { switchover_without_candidate >/dev/null 2>&1; outcome_log; }
+          When call without_candidate
+          The output should include '"result":"succeeded","at":"'
+          The output should include '"oldPrimary":"redis1","newPrimary":"redis3"'
+          The output should include '"writePauseMs":250'
+        End
+
+        It "records a failed switchover with no candidate"
+          KB_SWITCHOVER_CANDIDATE_FQDN=""
+          check_redis_kernel_status() { echo "redis1"; }
+          failover_with_writes_paused() { outcome_pause_started_ms=1000; outcome_pause_ended_ms=6000; outcome_reason=sentinel-did-not-switch; return 1; }
+          without_candidate() { switchover_without_candidate >/dev/null 2>&1; outcome_log; }
+          When call without_candidate
+          The output should include '"result":"failed"'
+          The output should include '"reason":"sentinel-did-not-switch"}'
+        End
+      End
+    End
+
     Context "switchover_with_candidate()"
       # the "configured replica-priority" cases cover the restore before a run
       Before 'restore_configured_priorities() { :; }'

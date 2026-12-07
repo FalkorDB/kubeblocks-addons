@@ -121,6 +121,46 @@ spec:
               fdb_retry "the primary service to follow the switchover to $candidate" \
                 fdb_assert_service_primary "$NAMESPACE" fdb-switch falkordb "$candidate"
 
+    - name: the old primary logged the outcome of the handover
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              state="$(fdb_state_dir)"
+              old_primary="$(cat "$state/primary")"
+              candidate="$(cat "$state/candidate")"
+
+              # KubeBlocks runs the switchover action in the kbagent container of
+              # the pod it switches over, the old primary, and the action writes
+              # one line to that container's log; the Admin Server reads it.
+              die() { fdb_fail "$@"; exit 1; }
+              logs="$(kubectl logs -n "$NAMESPACE" "$old_primary" -c kbagent)" ||
+                die "could not read the kbagent log of $old_primary"
+              outcome="$(echo "$logs" | grep '^falkordb-switchover-outcome ' | tail -1 || true)"
+              echo "outcome: $outcome"
+              if [ -z "$outcome" ]; then
+                echo "$logs" | tail -50 >&2
+                kubectl exec -n "$NAMESPACE" "$old_primary" -c kbagent -- tail -30 /tmp/switchover.log >&2 || true
+                die "no switchover outcome in the kbagent log of $old_primary"
+              fi
+              field() { echo "$outcome" | sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
+              [ "$(field result)" = succeeded ] || die "the outcome is not succeeded"
+              [ "$(field oldPrimary)" = "$old_primary" ] || die "the outcome names $(field oldPrimary) as the old primary, not $old_primary"
+              [ "$(field newPrimary)" = "$candidate" ] || die "the outcome names $(field newPrimary) as the new primary, not $candidate"
+              [ "$(field pauseExpired)" = false ] || die "the write pause ran out before the old primary was demoted"
+              pause="$(field writePauseMs)"; limit="$(field writePauseLimitMs)"
+              [ "$pause" -gt 0 ] && [ "$pause" -le "$limit" ] ||
+                die "writes were paused for $pause ms, outside (0, $limit]"
+              # The candidate took over with everything every replica had reached
+              # while writes were paused; the old primary's replication PINGs,
+              # not paused, may add a few bytes past it, but no client write can.
+              handover="$(field handoverOffset)"; second="$(field newPrimarySecondReplOffset)"
+              # null when the new primary's INFO couldn't be read right after
+              if [ "$second" != null ]; then
+                [ "$second" -ge $((handover + 1)) ] ||
+                  die "the new primary's history starts at $second, before the handover offset $handover"
+              fi
+
     - name: no acknowledged write was lost and writes stopped only briefly
       try:
         - script:

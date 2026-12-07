@@ -238,6 +238,54 @@ Sentinel answers. The switchover pauses writes for at most the
 `down-after-milliseconds` and watches a failover for the `failover-timeout` and
 15 s more.
 
+#### Switchover
+
+A switchover loses no acknowledged write when it completes within the write
+pause: it pauses writes on the primary (`CLIENT PAUSE <down-after-milliseconds>
+WRITE`), waits until every replica it can reach, and the candidate, has applied
+the primary's whole `master_repl_offset`, asks Sentinel to fail over, makes the
+old primary a replica of the new one (a partial resync through PSYNC2) and
+unpauses. When the replicas don't catch up within the pause, it unpauses and
+fails without promoting anything. A failover that hasn't switched by the end of
+the pause is still watched, and the old primary demoted as soon as it does;
+writes it took in between may be lost, and the outcome says so.
+
+Each run that paused writes prints one line in its output
+(`/tmp/switchover.log`) and tries to append it to the log of the container it
+runs in. KubeBlocks runs the switchover action in the `kbagent` container of
+the old primary's pod (with the `falkordb` container's mounts), so the line is
+in that container's log (`kubectl logs -n <namespace> <old primary> -c
+kbagent`). Writing to that log is best effort: when it fails, the run goes on
+and only its own output has the line.
+
+```
+falkordb-switchover-outcome {"version":1,"result":"succeeded","at":"2026-12-07T10:00:00Z","oldPrimary":"db-falkordb-0","newPrimary":"db-falkordb-1","newPrimaryAddress":"db-falkordb-1.db-falkordb-headless.ns.svc.cluster.local:6379","writePauseMs":840,"writePauseLimitMs":30000,"pauseExpired":false,"handoverOffset":184211,"newPrimarySecondReplOffset":184212}
+```
+
+`writePauseMs` is how long writes were paused, never more than
+`writePauseLimitMs`, the most they could be. `handoverOffset` is the primary's
+replication offset that every replica had reached while writes were paused,
+and `newPrimarySecondReplOffset` the new primary's `second_repl_offset`, or
+`null` when it couldn't be read. It is at least `handoverOffset + 1` when the
+new primary had everything the replicas had while writes were paused, and can
+be a few bytes more: the old primary still sends replication PINGs while
+writes are paused, but no client write. `pauseExpired` is true when the failover went ahead but the pause ran
+out before the old primary was demoted, so it may have taken writes that are
+lost; a run that stopped before failing over (replicas not caught up) leaves
+it false. `newPrimary` and `newPrimaryAddress` are there whenever Sentinel
+switched the primary, even in a failed run; when the run then confirmed which
+pod is the primary (the candidate, or another replica), they and
+`newPrimarySecondReplOffset` all describe that pod. A failed run has
+`"result":"failed"` and a `reason`: `replicas-not-caught-up`,
+`sentinel-did-not-switch`, `old-primary-not-demoted` (the pause ran out before
+the old primary became a replica), `candidate-not-promoted` (another replica
+is the primary), `candidate-unconfirmed` (the switch happened, but no pod
+could be confirmed as the primary afterwards) or `interrupted` (the run was
+stopped, as by the preStop hand-over's timeout, before it finished; writes stay
+paused until the pause ends on its own, and `pauseExpired` is true when
+Sentinel had been asked to fail over and the old primary was not yet seen to
+be a replica).
+
 #### Default password
 
 Unless the Cluster names a Secret for the `default` account, KubeBlocks
