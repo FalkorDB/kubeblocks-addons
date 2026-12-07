@@ -273,12 +273,18 @@ writes are paused, but no client write. `pauseExpired` is true when the failover
 out before the old primary was demoted, so it may have taken writes that are
 lost; a run that stopped before failing over (replicas not caught up) leaves
 it false. `newPrimary` and `newPrimaryAddress` are there whenever Sentinel
-switched the primary, even in a failed run. A failed run has
+switched the primary, even in a failed run; when the run then confirmed which
+pod is the primary (the candidate, or another replica), they and
+`newPrimarySecondReplOffset` all describe that pod. A failed run has
 `"result":"failed"` and a `reason`: `replicas-not-caught-up`,
 `sentinel-did-not-switch`, `old-primary-not-demoted` (the pause ran out before
 the old primary became a replica), `candidate-not-promoted` (another replica
-is the primary) or `candidate-unconfirmed` (the switch happened, but no pod
-could be confirmed as the primary afterwards).
+is the primary), `candidate-unconfirmed` (the switch happened, but no pod
+could be confirmed as the primary afterwards) or `interrupted` (the run was
+stopped, as by the preStop hand-over's timeout, before it finished; writes stay
+paused until the pause ends on its own, and `pauseExpired` is true when
+Sentinel had been asked to fail over and the old primary was not yet seen to
+be a replica).
 
 #### Default password
 

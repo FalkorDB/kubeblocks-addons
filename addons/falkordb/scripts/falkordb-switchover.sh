@@ -61,6 +61,13 @@ outcome_pause_ended_ms=""
 outcome_handover_offset=""
 outcome_pause_expired=false
 outcome_reason=""
+# The old primary, whether Sentinel was asked to fail it over, when it was seen
+# to be a replica (ms since the epoch), and whether the outcome line went out:
+# what on_switchover_interrupted needs to record a run stopped part way.
+outcome_old_primary=""
+outcome_failover_requested=false
+outcome_demoted_ms=""
+outcome_emitted=false
 # The outcome line also goes to the log of the container the run is in, where
 # the Admin Server reads it: the action's output stays in /tmp/switchover.log,
 # and KubeBlocks keeps none of it. KubeBlocks runs the switchover action in its
@@ -647,6 +654,11 @@ failover_with_writes_paused() {
   outcome_pause_started_ms=$pause_started_ms
   fence_deadline_ms=$((pause_started_ms + write_pause_ms))
   outcome_pause_deadline_ms=$fence_deadline_ms
+  outcome_old_primary=$old_primary
+  # The preStop hand-over runs this under a timeout, which may stop it while
+  # writes are paused: the outcome line still records the run.
+  trap 'on_switchover_interrupted 143' TERM
+  trap 'on_switchover_interrupted 130' INT
   echo "writes paused on $old_primary for $write_pause_ms ms, sentinel's down-after-milliseconds"
 
   while fence_time_left; do
@@ -668,6 +680,7 @@ failover_with_writes_paused() {
 
   # A request that timed out, or failed after a sentinel took it, may still have
   # started the failover, so its outcome is read from the sentinels either way.
+  outcome_failover_requested=true
   execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" || failover_rc=$?
   wait_for_sentinel_to_switch_master "$initial_addr" "$fence_deadline_ms" || switch_rc=$?
   if [ $switch_rc -eq 2 ]; then
@@ -706,8 +719,9 @@ failover_with_writes_paused() {
     return 1
   fi
   # Sentinel may have reported the switch just before the pause's end, and the
-  # demotion finished after it: the old primary took writes in between.
-  if is_empty "$outcome_pause_ended_ms" && [ "$(now_ms)" -ge "$outcome_pause_deadline_ms" ]; then
+  # demotion finished after it: the old primary took writes in between. When
+  # the old primary was seen to be a replica counts, not when this runs.
+  if is_empty "$outcome_pause_ended_ms" && [ "$outcome_demoted_ms" -ge "$outcome_pause_deadline_ms" ]; then
     note_pause_end "$outcome_pause_deadline_ms"
     outcome_pause_expired=true
   fi
@@ -737,6 +751,7 @@ demote_old_primary() {
   for ((attempt = 0; attempt < 3; attempt++)); do
     execute_sub_command "$old_primary" "$redis_service_port" "$REDIS_DEFAULT_PASSWORD" "REPLICAOF $new_primary_host $new_primary_port" || true
     if [ "$(check_redis_role "$old_primary" "$redis_service_port" 2>/dev/null)" = "secondary" ]; then
+      outcome_demoted_ms=$(now_ms)
       echo "$old_primary is now a replica of $new_primary_host:$new_primary_port"
       return 0
     fi
@@ -753,12 +768,35 @@ demoted_within_pause() {
   local old_primary="$1"
   while ! is_empty "$fence_deadline_ms" && fence_time_left; do
     if [ "$(check_redis_role "$old_primary" "$redis_service_port" 2>/dev/null)" = "secondary" ]; then
+      outcome_demoted_ms=$(now_ms)
       echo "$old_primary was demoted while writes were paused"
       return 0
     fi
     sleep_when_ut_mode_false 0.1
   done
   return 1
+}
+
+# usage: on_switchover_interrupted <exit status>
+# Runs on SIGTERM or SIGINT once writes are paused, as when the preStop
+# hand-over's timeout stops the run: records the run as interrupted, unless its
+# outcome line is out already, and exits. Writes are not unpaused, as the old
+# primary may still be a master that Sentinel is failing over; the pause ends on
+# its own. Once Sentinel was asked to fail over, an old primary not yet seen to
+# be a replica may take writes after the pause that the new primary never gets.
+on_switchover_interrupted() {
+  local status="$1"
+  trap - TERM INT
+  if [ "$outcome_emitted" != true ]; then
+    echo "Error: the switchover was interrupted" >&2
+    note_pause_end "$outcome_pause_deadline_ms"
+    if [ "$outcome_failover_requested" = true ] && is_empty "$outcome_demoted_ms"; then
+      outcome_pause_expired=true
+    fi
+    is_empty "$outcome_reason" && outcome_reason=interrupted
+    emit_switchover_outcome failed "$outcome_old_primary"
+  fi
+  exit "$status"
 }
 
 # A failed unpause does not fail the switchover: it only keeps writers waiting
@@ -820,16 +858,12 @@ emit_switchover_outcome() {
     pause_ms=$((outcome_pause_ended_ms - outcome_pause_started_ms))
   fi
   # Sentinel may have switched even when the run failed after it (the old
-  # primary not demoted, another replica promoted than the candidate).
+  # primary not demoted, another replica promoted than the candidate). The
+  # name, the address and the offset all come from one primary: the one
+  # Sentinel reported, or the one switchover_with_candidate confirmed later.
   if ! is_empty "$new_primary_host"; then
     new_address="$new_primary_host:$new_primary_port"
-    # Sentinel may know the new primary by its IP; a successful switchover to a
-    # candidate has checked that the candidate is the new primary.
-    if [ "$result" = succeeded ] && ! is_empty "${KB_SWITCHOVER_CANDIDATE_FQDN:-}"; then
-      new_primary=$(pod_name_of "$KB_SWITCHOVER_CANDIDATE_FQDN")
-    else
-      new_primary=$(pod_name_of "$new_primary_host")
-    fi
+    new_primary=$(pod_name_of "$new_primary_host")
     second_offset=$(redis_cli_timeout_seconds=$priority_read_timeout_seconds second_repl_offset_of "$new_primary_host" "$new_primary_port")
   fi
   line="falkordb-switchover-outcome {\"version\":1,\"result\":\"$result\""
@@ -847,10 +881,19 @@ emit_switchover_outcome() {
     line+=",\"reason\":\"$outcome_reason\""
   fi
   line+="}"
+  outcome_emitted=true
   echo "$line"
   { echo "$line" >> "$switchover_outcome_log"; } 2>/dev/null ||
     echo "Warning: could not write the outcome to $switchover_outcome_log" >&2
   return 0
+}
+
+# usage: take_confirmed_primary <pod_fqdn>
+# Makes the pod seen to run as the primary the new primary the outcome line
+# names, in place of the one Sentinel reported during the handover.
+take_confirmed_primary() {
+  new_primary_host="$1"
+  new_primary_port="$redis_service_port"
 }
 
 # set target candidate highest priority to make sure it will be promoted to master
@@ -1049,6 +1092,9 @@ switchover_with_candidate() {
       check_switchover_result "$KB_SWITCHOVER_CANDIDATE_FQDN" "" || switchover_rc=$?
     fi
     if [ $switchover_rc -eq 0 ]; then
+      # The candidate is the primary now. Sentinel may know it by its IP, or
+      # have named another replica first, so the outcome names the candidate.
+      take_confirmed_primary "$KB_SWITCHOVER_CANDIDATE_FQDN"
       emit_switchover_outcome succeeded "$initial_master"
     else
       # The handover went through, but the candidate could not be confirmed as
@@ -1058,6 +1104,7 @@ switchover_with_candidate() {
         if current_primary=$(check_redis_kernel_status 2>/dev/null) &&
           [[ "$current_primary" != "$KB_SWITCHOVER_CANDIDATE_FQDN"* ]]; then
           outcome_reason=candidate-not-promoted
+          take_confirmed_primary "$current_primary"
         else
           outcome_reason=candidate-unconfirmed
         fi

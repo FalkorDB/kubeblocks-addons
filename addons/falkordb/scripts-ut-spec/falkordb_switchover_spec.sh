@@ -905,16 +905,6 @@ master_host:redis-master"
         The output should include '"oldPrimary":"redis1","newPrimary":"redis2","newPrimaryAddress":"redis2.headless.ns.svc:6379"'
       End
 
-      It "names a candidate that took over by its pod, though sentinel knows it by its IP"
-        KB_SWITCHOVER_CANDIDATE_FQDN="redis2"
-        get_sentinel_master_addr() {
-          if [ -n "$failover_started" ]; then echo "10.0.0.2 6379"; else echo "10.0.0.1 6379"; fi
-        }
-        check_redis_role() { if [ "$1" = "10.0.0.2" ]; then echo "primary"; else echo "secondary"; fi; }
-        When call handed_over
-        The output should include '"newPrimary":"redis2","newPrimaryAddress":"10.0.0.2:6379"'
-      End
-
       It "records an aborted handover, with no handover offset, when the replicas do not catch up"
         replicas_caught_up() { return 1; }
         aborted() {
@@ -992,6 +982,65 @@ master_host:redis-master"
         The output should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
       End
 
+      It "takes the old primary as demoted when it was seen to be a replica, not when the run got to it"
+        # seen to be a replica 100 ms before the pause ends; the run resumes after it
+        demote_old_primary() { outcome_demoted_ms=$((outcome_pause_deadline_ms - 100)); fake_now_ms=$((outcome_pause_deadline_ms + 500)); }
+        When call handed_over
+        The output should include '"result":"succeeded"'
+        The output should include '"pauseExpired":false'
+      End
+
+      Context "when the run is stopped while writes are paused"
+        # the preStop hand-over's timeout sends SIGTERM to the run
+        stopped() {
+          failover_with_writes_paused redis1 >/dev/null 2>&1
+          echo "not reached"
+        }
+
+        It "records the run as interrupted, and leaves writes paused, when it is stopped before the old primary is demoted"
+          execute_sub_command() {
+            [[ "$4" == REPLICAOF* ]] && kill -TERM "$BASHPID"
+            echo "cmd $1: $4" >> "${SHELLSPEC_TMPBASE:-/tmp}/stopped-cmds"
+          }
+          # neither REPLICAOF nor sentinel demotes the old primary
+          check_redis_role() { echo "primary"; }
+          : > "${SHELLSPEC_TMPBASE:-/tmp}/stopped-cmds"
+          When run stopped
+          The status should eq 143
+          The output should eq ""
+          The contents of file "$switchover_outcome_log" should start with 'falkordb-switchover-outcome {"version":1,"result":"failed"'
+          The contents of file "$switchover_outcome_log" should include '"oldPrimary":"redis1","newPrimary":"redis2"'
+          # Sentinel was asked to fail over and the old primary is not yet a replica
+          The contents of file "$switchover_outcome_log" should include '"writePauseMs":5000,"writePauseLimitMs":5000,"pauseExpired":true'
+          The contents of file "$switchover_outcome_log" should include '"reason":"interrupted"}'
+          The contents of file "${SHELLSPEC_TMPBASE:-/tmp}/stopped-cmds" should not include "CLIENT UNPAUSE"
+        End
+
+        It "does not take writes as at risk when it is stopped before sentinel is asked to fail over"
+          replicas_caught_up() { kill -TERM "$BASHPID"; return 1; }
+          When run stopped
+          The status should eq 143
+          The output should eq ""
+          The contents of file "$switchover_outcome_log" should include '"pauseExpired":false'
+          The contents of file "$switchover_outcome_log" should include '"reason":"interrupted"}'
+          The contents of file "$switchover_outcome_log" should not include '"newPrimary"'
+        End
+
+        It "records nothing more when it is stopped after the outcome line went out"
+          emitted_then_stopped() {
+            failover_with_writes_paused redis1 >/dev/null 2>&1
+            emit_switchover_outcome succeeded redis1 >/dev/null
+            kill -TERM "$BASHPID"
+            echo "not reached"
+          }
+          When run emitted_then_stopped
+          The status should eq 143
+          The output should eq ""
+          The contents of file "$switchover_outcome_log" should include '"result":"succeeded"'
+          The contents of file "$switchover_outcome_log" should not include '"interrupted"'
+        End
+      End
+
       It "records the pause's end, not the unpause's, when the unpause fails"
         execute_sub_command() { [ "$4" != "CLIENT UNPAUSE" ]; }
         When call handed_over
@@ -1053,23 +1102,59 @@ master_host:redis-master"
           The output should include '"writePauseMs":800'
         End
 
+        Context "with the new primary sentinel reported other than the candidate it confirmed"
+          Before 'KB_SWITCHOVER_CANDIDATE_FQDN=redis2.headless.ns.svc; REDIS_POD_FQDN_LIST="redis1.headless.ns.svc,redis2.headless.ns.svc,redis3.headless.ns.svc"'
+          check_redis_role() { case "$1" in redis2*) echo "secondary" ;; *) echo "primary" ;; esac; }
+          check_redis_kernel_status() { echo "redis1.headless.ns.svc"; }
+          set_redis_priorities() { :; }
+          recover_redis_priorities() { :; }
+          check_switchover_result() { :; }
+          # each pod's own second_repl_offset
+          redis_config_get() {
+            case "$1" in redis2*) printf 'second_repl_offset:78\r\n' ;; *) printf 'second_repl_offset:999\r\n' ;; esac
+          }
+          with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
+
+          It "names the candidate by its pod, its address and its offset, though sentinel knew it by its IP"
+            failover_with_writes_paused() {
+              outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800; outcome_handover_offset=77
+              new_primary_host=10.0.0.2; new_primary_port=6379
+            }
+            When call with_candidate
+            The output should include '"newPrimary":"redis2","newPrimaryAddress":"redis2.headless.ns.svc:6379"'
+            The output should include '"newPrimarySecondReplOffset":78'
+          End
+
+          It "names the candidate throughout when sentinel first named another replica"
+            failover_with_writes_paused() {
+              outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800; outcome_handover_offset=77
+              new_primary_host=redis3.headless.ns.svc; new_primary_port=6379
+            }
+            When call with_candidate
+            The output should include '"newPrimary":"redis2","newPrimaryAddress":"redis2.headless.ns.svc:6379"'
+            The output should include '"newPrimarySecondReplOffset":78'
+            The output should not include 'redis3'
+          End
+        End
+
         It "records a switchover to a candidate that did not take over as failed"
           KB_SWITCHOVER_CANDIDATE_FQDN=redis2
           check_redis_role() { case "$1" in redis2) echo "secondary" ;; *) echo "primary" ;; esac; }
-          check_redis_kernel_status() { echo "redis1"; }
           set_redis_priorities() { :; }
           recover_redis_priorities() { :; }
-          # sentinel promoted another replica than the candidate
+          # sentinel first reported redis3; redis4 is the primary in the end
+          check_redis_kernel_status() { if [ -n "$switched" ]; then echo "redis4"; else echo "redis1"; fi; }
           failover_with_writes_paused() {
+            switched=1
             outcome_pause_started_ms=1000; outcome_pause_ended_ms=1800
-            new_primary_host=redis3; new_primary_port=6379
+            new_primary_host=redis3; new_primary_port=6380
           }
           check_switchover_result() { return 1; }
           with_candidate() { switchover_with_candidate >/dev/null 2>&1; outcome_log; }
           When call with_candidate
           The output should include '"result":"failed"'
-          # named by its address, not as the candidate
-          The output should include '"newPrimary":"redis3","newPrimaryAddress":"redis3:6379"'
+          # the primary seen at the end, not the candidate nor sentinel's first report
+          The output should include '"newPrimary":"redis4","newPrimaryAddress":"redis4:6379"'
           The output should include '"reason":"candidate-not-promoted"}'
         End
 
