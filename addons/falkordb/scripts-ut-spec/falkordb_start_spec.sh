@@ -1387,6 +1387,7 @@ Describe "FalkorDB Start Bash Script Tests"
           "appendonly.aof" file
           "temp-123.rdb" file
           ".kb-data-protection" file
+          ".kb-data-protection-done" file
           ".restore_keys" dir
         End
 

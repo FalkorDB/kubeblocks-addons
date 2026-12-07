@@ -4,6 +4,16 @@ set -o pipefail
 export PATH="$PATH:$DP_DATASAFED_BIN_PATH"
 export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH"
 mkdir -p ${DATA_DIR}
+# A restore pod can be killed after this script finished (its restore-manager
+# container outlives it), and the retry would find the restored data and fail
+# the guard below. The done record names the restore, so the retry of a
+# finished restore succeeds without redoing it, and a crashed one restores again.
+done_file=${DATA_DIR}/.kb-data-protection-done
+restore_id="${DP_BACKUP_NAME}"
+if [ -f "${done_file}" ] && [ "$(cat "${done_file}")" == "${restore_id}" ]; then
+  echo "${restore_id} is already restored to ${DATA_DIR}"
+  exit 0
+fi
 res=`find ${DATA_DIR} -type f`
 data_protection_file=${DATA_DIR}/.kb-data-protection
 if [ ! -z "${res}" ] && [ ! -f ${data_protection_file} ]; then
@@ -17,4 +27,7 @@ datasafed pull "users.acl" "users.acl"
 if [ "${REBUILD_CLUSTER_INSTANCE}" == "true" ]; then
   touch rebuild.flag
 fi
+sync
+# written whole, then renamed, so a retry never reads a partial record
+echo "${restore_id}" > "${done_file}.tmp" && mv "${done_file}.tmp" "${done_file}" && sync
 rm -rf ${data_protection_file} && sync

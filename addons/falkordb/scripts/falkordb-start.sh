@@ -838,6 +838,7 @@ get_peer_replication_role() {
 # other than the files this addon writes before the server ever runs. Anything
 # unknown counts as data so that the check fails closed: dump.rdb, the AOF dir,
 # a restored backup, or a half-finished restore (.kb-data-protection, .restore_keys).
+# A finished restore's record (.kb-data-protection-done) sits next to its data.
 redis_data_dir_has_persisted_data() {
   persisted_data_entry=""
   [ -e "$redis_data_dir" ] || [ -L "$redis_data_dir" ] || return 1
