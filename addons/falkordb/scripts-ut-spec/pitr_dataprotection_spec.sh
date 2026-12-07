@@ -817,16 +817,29 @@ file appendonly.aof.1.base.rdb seq 1 type b"
 SET a 1"
     End
 
-    It "restores again when retried after it failed part way through"
+    It "restores again when retried after it was cut short part way through"
       prepare_remote_archive
-      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500 STUB_PULL_RC=42
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      export STUB_RANGE_PULLS="$work_dir/range-pulls"
+      echo "/1000.1.tar.zst partial" > "$STUB_RANGE_PULLS"
       restore_once
-      unset STUB_PULL_RC
       When run run_restore
       The status should be success
       The output should include "Restore complete."
       The contents of file "$DATA_DIR/.kb-data-protection-done" should equal "fdb-aof restore-at-1500"
       The path "$DATA_DIR/.kb-data-protection" should not be exist
+    End
+
+    It "removes the placeholder when killed after it recorded the restore"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_once
+      touch "$DATA_DIR/.kb-data-protection"
+      When run run_restore
+      The status should be success
+      The output should include "fdb-aof restore-at-1500 is already restored to $DATA_DIR"
+      The path "$DATA_DIR/.kb-data-protection" should not be exist
+      The result of function datasafed_pulls should equal 0
     End
 
     It "refuses a data directory restored to another restore time"

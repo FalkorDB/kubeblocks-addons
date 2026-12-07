@@ -838,7 +838,6 @@ get_peer_replication_role() {
 # other than the files this addon writes before the server ever runs. Anything
 # unknown counts as data so that the check fails closed: dump.rdb, the AOF dir,
 # a restored backup, or a half-finished restore (.kb-data-protection, .restore_keys).
-# A finished restore's record (.kb-data-protection-done) sits next to its data.
 redis_data_dir_has_persisted_data() {
   persisted_data_entry=""
   [ -e "$redis_data_dir" ] || [ -L "$redis_data_dir" ] || return 1
@@ -857,6 +856,9 @@ redis_data_dir_has_persisted_data() {
       .fixed_pod_ip_enabled) ;;
       # written by falkordb-role-probe.sh once the server runs
       .kb_last_role|.kb_last_role.tmp) ;;
+      # a finished restore's record, not data: the sharded restore writes it
+      # next to users.acl alone, before its data is loaded
+      .kb-data-protection-done|.kb-data-protection-done.tmp) ;;
       # created by mkfs at the root of a fresh ext* volume
       lost+found) ;;
       *)

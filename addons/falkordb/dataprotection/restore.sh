@@ -13,6 +13,9 @@ done_file=${DATA_DIR}/.kb-data-protection-done
 restore_id="${DP_BACKUP_NAME}"
 if [ -f "${done_file}" ] && [ "$(cat "${done_file}")" == "${restore_id}" ]; then
   echo "${restore_id} is already restored to ${DATA_DIR}"
+  # killed between writing the record and removing the placeholder
+  rm -f "${data_protection_file}"
+  sync
   exit 0
 fi
 res=`find ${DATA_DIR} -type f`

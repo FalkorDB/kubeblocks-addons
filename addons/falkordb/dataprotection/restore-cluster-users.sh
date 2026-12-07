@@ -8,14 +8,17 @@ mkdir -p ${DATA_DIR}
 # container outlives it), and the retry would find the restored data and fail
 # the guard below. The done record names the restore, so the retry of a
 # finished restore succeeds without redoing it, and a crashed one restores again.
+data_protection_file=${DATA_DIR}/.kb-data-protection
 done_file=${DATA_DIR}/.kb-data-protection-done
 restore_id="${DP_BACKUP_NAME}"
 if [ -f "${done_file}" ] && [ "$(cat "${done_file}")" == "${restore_id}" ]; then
   echo "${restore_id} is already restored to ${DATA_DIR}"
+  # killed between writing the record and removing the placeholder
+  rm -f "${data_protection_file}"
+  sync
   exit 0
 fi
 res=`find ${DATA_DIR} -type f`
-data_protection_file=${DATA_DIR}/.kb-data-protection
 if [ ! -z "${res}" ] && [ ! -f ${data_protection_file} ]; then
   echo "${DATA_DIR} is not empty! Please make sure that the directory is empty before restoring the backup."
   exit 1
