@@ -59,9 +59,12 @@ outcome_pause_ended_ms=""
 outcome_handover_offset=""
 outcome_pause_expired=false
 outcome_reason=""
-# The outcome line also goes to the container's own log, where the Admin Server
-# reads it (the action's output stays in /tmp/switchover.log, and KubeBlocks
-# keeps none of it); PID 1 is falkordb-start.sh, whose stdout that log is.
+# The outcome line also goes to the log of the container the run is in, where
+# the Admin Server reads it: the action's output stays in /tmp/switchover.log,
+# and KubeBlocks keeps none of it. KubeBlocks runs the switchover action in its
+# kbagent container, whose PID 1 is kbagent, so the line is in the kbagent
+# container's log; the preStop hand-over runs in the falkordb container, where
+# PID 1 is falkordb-start.sh.
 switchover_outcome_log=/proc/1/fd/1
 # bounds every redis-cli call; while writes are paused, the time left caps it
 redis_cli_timeout_seconds=5
@@ -765,7 +768,7 @@ json_number_or_null() {
 
 # usage: emit_switchover_outcome <succeeded|failed> <old_primary_fqdn>
 # Prints one line, "falkordb-switchover-outcome <json>", for a run that paused
-# writes, and writes it to the container's log too: which pod was the primary,
+# writes, and writes it to the container's log too (switchover_outcome_log): which pod was the primary,
 # which one is now, how long writes were paused for (and the most they could
 # be), the handover offset, the new primary's second_repl_offset, and whether
 # the pause ran out first, in which case the old primary took writes again

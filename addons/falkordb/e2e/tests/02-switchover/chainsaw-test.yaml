@@ -130,13 +130,19 @@ spec:
               old_primary="$(cat "$state/primary")"
               candidate="$(cat "$state/candidate")"
 
-              # The switchover action writes one line to the container's log of
-              # the pod it ran on, the old primary; the Admin Server reads it.
-              outcome="$(kubectl logs -n "$NAMESPACE" "$old_primary" -c falkordb |
-                grep '^falkordb-switchover-outcome ' | tail -1)"
-              echo "$outcome"
+              # KubeBlocks runs the switchover action in the kbagent container of
+              # the pod it switches over, the old primary, and the action writes
+              # one line to that container's log; the Admin Server reads it.
               die() { fdb_fail "$@"; exit 1; }
-              [ -n "$outcome" ] || die "no switchover outcome in the log of $old_primary"
+              logs="$(kubectl logs -n "$NAMESPACE" "$old_primary" -c kbagent)" ||
+                die "could not read the kbagent log of $old_primary"
+              outcome="$(echo "$logs" | grep '^falkordb-switchover-outcome ' | tail -1 || true)"
+              echo "outcome: $outcome"
+              if [ -z "$outcome" ]; then
+                echo "$logs" | tail -50 >&2
+                kubectl exec -n "$NAMESPACE" "$old_primary" -c kbagent -- tail -30 /tmp/switchover.log >&2 || true
+                die "no switchover outcome in the kbagent log of $old_primary"
+              fi
               field() { echo "$outcome" | sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
               [ "$(field result)" = succeeded ] || die "the outcome is not succeeded"
               [ "$(field oldPrimary)" = "$old_primary" ] || die "the outcome names $(field oldPrimary) as the old primary, not $old_primary"

@@ -250,8 +250,11 @@ failover that hasn't switched by the end of the pause is still watched, and
 the old primary demoted as soon as it does; writes it took in between may be
 lost, and the outcome says so.
 
-Each run that paused writes prints one line, in its output and in the
-`falkordb` container's log of the pod it ran on (the old primary):
+Each run that paused writes prints one line, in its output
+(`/tmp/switchover.log`) and in the log of the container it ran in: KubeBlocks
+runs the switchover action in the `kbagent` container of the old primary's pod,
+so the line is in that container's log (`kubectl logs <old primary> -c
+kbagent`):
 
 ```
 falkordb-switchover-outcome {"version":1,"result":"succeeded","at":"2026-12-07T10:00:00Z","oldPrimary":"db-falkordb-0","newPrimary":"db-falkordb-1","newPrimaryAddress":"db-falkordb-1.db-falkordb-headless.ns.svc.cluster.local:6379","writePauseMs":840,"writePauseLimitMs":30000,"pauseExpired":false,"handoverOffset":184211,"newPrimarySecondReplOffset":184212}
