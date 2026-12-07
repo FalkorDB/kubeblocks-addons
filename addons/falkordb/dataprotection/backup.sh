@@ -80,9 +80,10 @@ else
   # and will archive the aof file together.
   # The role record names this pod; restored to every pod it would mislead
   # the start script (see falkordb-start.sh, read_last_role). The restore's
-  # done record names the backup this pod was restored from, not this one.
+  # done record names the backup this pod was restored from, not this one;
+  # matched at any depth, as a key restore writes it under .restore_keys.
   tar -cvf - --exclude=./.kb_last_role --exclude=./.kb_last_role.tmp \
-    --exclude=./.kb-data-protection-done --exclude=./.kb-data-protection-done.tmp \
+    --exclude=.kb-data-protection-done --exclude=.kb-data-protection-done.tmp \
     ./ | datasafed push -z zstd-fastest - "${DP_BACKUP_NAME}.tar.zst"
   save_sentinel_acl
 fi
