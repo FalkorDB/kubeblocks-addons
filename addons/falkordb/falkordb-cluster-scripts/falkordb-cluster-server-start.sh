@@ -803,7 +803,7 @@ scan_replica_no_failover() {
   # them would never stop being read (redis itself refuses to start on such a loop), while
   # any depth of files that do not is read
   local chain="${2:-$'\n'}"
-  local line key value rest included
+  local line key value rest included included_pattern
   if [ ! -r "$file" ]; then
     return 0
   fi
@@ -819,10 +819,18 @@ scan_replica_no_failover() {
     esac
     case "${key,,}" in
       include)
-        # unquoted on purpose: the shell expands a glob as redis does
-        for included in $value; do
+        # the path is everything after the directive; quoted, it may hold spaces
+        included_pattern="${line#"${line%%[![:space:]]*}"}"
+        included_pattern="${included_pattern#"$key"}"
+        included_pattern="${included_pattern#"${included_pattern%%[![:space:]]*}"}"
+        included_pattern="${included_pattern%"${included_pattern##*[![:space:]]}"}"
+        case "$included_pattern" in
+          \"*\"|\'*\') included_pattern=${included_pattern:1:${#included_pattern}-2} ;;
+        esac
+        # compgen expands a glob as redis does, and prints a plain path when it exists
+        while IFS= read -r included; do
           scan_replica_no_failover "$included" "$chain"
-        done
+        done < <(compgen -G "$included_pattern")
         ;;
       cluster-replica-no-failover|cluster-slave-no-failover)
         scanned_replica_no_failover="${value,,}"

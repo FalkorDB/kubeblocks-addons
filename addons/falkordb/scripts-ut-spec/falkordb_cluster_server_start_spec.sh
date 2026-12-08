@@ -2021,6 +2021,23 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -rf ./nested-conf.d
     End
 
+    It "follows a quoted include whose path holds spaces"
+      mkdir -p "./nested conf.d"
+      echo "cluster-replica-no-failover yes" > "./nested conf.d/10 guard.conf"
+      printf '  include   "./nested conf.d/*.conf"  \r\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf "./nested conf.d"
+    End
+
+    It "ignores an include that matches no file"
+      printf 'cluster-replica-no-failover yes\ninclude ./no-such-dir/*.conf\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
     It "follows includes however deep they go"
       mkdir -p ./nested-conf.d
       for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
