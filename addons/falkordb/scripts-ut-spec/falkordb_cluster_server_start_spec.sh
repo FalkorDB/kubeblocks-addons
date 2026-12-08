@@ -2000,6 +2000,35 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       End
     End
 
+    It "follows an include inside an included file, and a glob"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
+      echo "include ./nested-conf.d/*.conf" > $redis_extra_conf
+      echo "cluster-replica-no-failover no" > $redis_template_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "lets a line after an include override the included file"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
+      printf 'include "./nested-conf.d/10-guard.conf"\ncluster-replica-no-failover no\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+      rm -rf ./nested-conf.d
+    End
+
+    It "stops on files that include each other"
+      echo "include $redis_extra_conf" > $redis_template_conf
+      printf 'cluster-replica-no-failover yes\ninclude %s\n' "$redis_template_conf" > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
     It "lets the extra config override the template"
       echo "cluster-replica-no-failover yes" > $redis_template_conf
       echo "cluster-replica-no-failover no" > $redis_extra_conf

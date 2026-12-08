@@ -791,29 +791,47 @@ scale_redis_cluster_replica() {
   done
 }
 
+# usage: scan_replica_no_failover <config file> [depth]
+# Reads a redis config file the way the server does, top to bottom and into each file it
+# includes (an include may be a glob) at the point of the include, and leaves the last
+# cluster-replica-no-failover it finds in scanned_replica_no_failover. redis.conf may
+# quote a value and end lines with CRLF; directive names and yes/no are case-insensitive,
+# and cluster-slave-no-failover is the directive's old name.
+scan_replica_no_failover() {
+  local file="$1"
+  local depth="${2:-0}"
+  local line key value rest included
+  # an include loop would otherwise never end; redis itself refuses to start on one
+  if [ ! -r "$file" ] || [ "$depth" -gt 8 ]; then
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    read -r key value rest <<< "$line" || true
+    case "$value" in
+      \"*\"|\'*\') value=${value:1:${#value}-2} ;;
+    esac
+    case "${key,,}" in
+      include)
+        # unquoted on purpose: the shell expands a glob as redis does
+        for included in $value; do
+          scan_replica_no_failover "$included" $((depth + 1))
+        done
+        ;;
+      cluster-replica-no-failover|cluster-slave-no-failover)
+        scanned_replica_no_failover="${value,,}"
+        ;;
+    esac
+  done < "$file"
+}
+
 # The value of cluster-replica-no-failover the database is configured with, "no" when it
 # sets none. redis.conf starts with an include of the template and of the extra config when
-# there is one (load_redis_template_conf) and everything else is appended after them, so
-# the files are read in that order and the last value wins, as it does for the server.
+# there is one (load_redis_template_conf) and everything else is appended after them.
 configured_replica_no_failover() {
-  local value
-  local conf
-  local config_files=()
-  for conf in "$redis_template_conf" "$redis_extra_conf" "$redis_real_conf"; do
-    [ -f "$conf" ] && config_files+=("$conf")
-  done
-  if [ ${#config_files[@]} -gt 0 ]; then
-    # redis.conf may quote a value and end lines with CRLF; directive names and yes/no
-    # are case-insensitive, and cluster-slave-no-failover is the directive's old name
-    value=$(awk '{ sub(/\r$/, "") }
-      (tolower($1) == "cluster-replica-no-failover" || tolower($1) == "cluster-slave-no-failover") {
-        v = $2
-        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
-        c = tolower(v)
-      }
-      END { print c }' "${config_files[@]}" 2>/dev/null)
-  fi
-  if equals "$value" "yes"; then
+  scanned_replica_no_failover=""
+  scan_replica_no_failover "$redis_real_conf"
+  if equals "$scanned_replica_no_failover" "yes"; then
     echo "yes"
   else
     echo "no"
