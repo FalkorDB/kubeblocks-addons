@@ -1252,9 +1252,10 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       It "still shuts down a rebuilt instance that can not reach the primary"
         local_node_is_replica() { return 0; }
         is_rebuild_instance() { return 0; }
+        shutdown_redis_server() { echo "shutdown called"; }
         When run scale_redis_cluster_replica
         The status should be failure
-        The stdout should include "FalkorDB server is ready, continue to scale out replica"
+        The stdout should include "shutdown called"
         The stderr should include "Failed to get the cluster id of the primary node"
       End
     End
@@ -2162,10 +2163,10 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
 
   Describe "local_node_in_sync()"
     replica_info() {
-      printf 'role:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\n' "$1" "$2"
+      printf 'role:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n' "$1" "$2" "${3:-idA}"
     }
-    primary_info() { printf 'role:master\r\nmaster_repl_offset:%s\r\n' "$1"; }
-    Before 'failover_guard_target_offset=""'
+    primary_info() { printf 'role:master\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n' "${2:-idA}" "$1"; }
+    After 'rm -f ./primary_asked ./local_reads'
 
     It "is not in sync while the replica's link to its primary is down"
       run_local_redis_command() { replica_info down 500; }
@@ -2181,30 +2182,50 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       The status should be success
       The contents of file ./primary_asked should eq "10.0.0.1:6379"
     End
-    After 'rm -f ./primary_asked'
 
-    It "is not in sync while the link is up and the replica is behind its primary"
-      run_local_redis_command() { replica_info up 400; }
+    It "is not in sync while the link is up and the replica stays behind its primary"
+      run_local_redis_command() { echo read >> ./local_reads; replica_info up 400; }
       run_redis_command() { primary_info 500; }
       When call local_node_in_sync
       The status should be failure
-      The variable failover_guard_target_offset should eq 500
+      # the first read, then one for each check against the sample
+      The lines of contents of file ./local_reads should eq 4
     End
 
-    It "is in sync once the replica reaches the offset sampled earlier, though the primary moved on"
-      failover_guard_target_offset=500
-      run_local_redis_command() { replica_info up 500; }
-      run_redis_command() { primary_info 900; }
+    It "is in sync when the replica reaches the sample on a later check"
+      run_local_redis_command() {
+        echo read >> ./local_reads
+        if [ "$(wc -l < ./local_reads)" -ge 3 ]; then replica_info up 500; else replica_info up 400; fi
+      }
+      run_redis_command() { primary_info 500; }
       When call local_node_in_sync
       The status should be success
     End
 
-    It "samples the primary again after the link went down"
-      failover_guard_target_offset=500
-      run_local_redis_command() { replica_info down 500; }
+    It "takes a new sample of the primary on every call"
+      run_local_redis_command() { replica_info up 400; }
+      run_redis_command() { echo asked >> ./primary_asked; primary_info 500; }
+      check_twice() { local_node_in_sync; local_node_in_sync; }
+      When call check_twice
+      The status should be failure
+      The lines of contents of file ./primary_asked should eq 2
+    End
+
+    It "is not in sync on another replication id than its primary, whatever the offset"
+      run_local_redis_command() { replica_info up 900 idOld; }
+      run_redis_command() { primary_info 500 idNew; }
       When call local_node_in_sync
       The status should be failure
-      The variable failover_guard_target_offset should eq ""
+    End
+
+    It "is not in sync when the link drops while it is checked"
+      run_local_redis_command() {
+        echo read >> ./local_reads
+        if [ "$(wc -l < ./local_reads)" -ge 2 ]; then replica_info down 500; else replica_info up 500; fi
+      }
+      run_redis_command() { primary_info 500; }
+      When call local_node_in_sync
+      The status should be failure
     End
 
     It "is not in sync when the primary can not be asked for its offset"

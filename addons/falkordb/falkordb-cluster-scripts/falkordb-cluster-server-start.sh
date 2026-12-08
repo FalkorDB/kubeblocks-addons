@@ -886,37 +886,51 @@ replication_info_field() {
   echo "$1" | awk -F: -v field="$2" '$1 == field {print $2; exit}'
 }
 
-# The replication offset of the primary the local replica has to reach before it counts as
-# in sync, sampled from the primary once the link to it is up. Empty while there is none.
-failover_guard_target_offset=""
+# how many times, a second apart, a replica is checked against one sample of its primary
+failover_guard_catch_up_checks=3
 
 # usage: replica_caught_up <info replication output of the local replica>
 # returns 0 when the link to the primary is up and the replica has applied everything the
-# primary held at a moment after the link came up. The link is up as soon as a partial
-# resync is accepted, before the replica has received the backlog it missed, so the link
-# alone does not show that a restarted replica is no longer behind.
+# primary held at a moment after that. The link is up as soon as a partial resync is
+# accepted, before the replica has received the backlog it missed, so the link alone does
+# not show that a restarted replica is no longer behind.
+# Every call takes a new sample of the primary, so nothing is carried over a reconnection
+# between two calls. An offset only compares within one replication history, so the
+# replica also has to be on the replication id the sample was taken from.
 replica_caught_up() {
   local replication_info="$1"
-  local primary_host primary_port primary_info local_offset
-  if ! echo "$replication_info" | grep -q '^master_link_status:up$'; then
-    # a new link needs a new sample
-    failover_guard_target_offset=""
-    return 1
-  fi
-  if is_empty "$failover_guard_target_offset"; then
-    primary_host=$(replication_info_field "$replication_info" master_host)
-    primary_port=$(replication_info_field "$replication_info" master_port)
-    primary_info=$(run_redis_command "$primary_host" "$primary_port" info replication) || return 1
-    failover_guard_target_offset=$(replication_info_field "$(echo "$primary_info" | tr -d '\r')" master_repl_offset)
-    [[ "$failover_guard_target_offset" =~ ^[0-9]+$ ]] || { failover_guard_target_offset=""; return 1; }
+  local primary_host primary_port primary_info target_offset target_replid check
+  echo "$replication_info" | grep -q '^master_link_status:up$' || return 1
+  primary_host=$(replication_info_field "$replication_info" master_host)
+  primary_port=$(replication_info_field "$replication_info" master_port)
+  primary_info=$(run_redis_command "$primary_host" "$primary_port" info replication) || return 1
+  primary_info=$(echo "$primary_info" | tr -d '\r')
+  target_offset=$(replication_info_field "$primary_info" master_repl_offset)
+  target_replid=$(replication_info_field "$primary_info" master_replid)
+  [[ "$target_offset" =~ ^[0-9]+$ ]] || return 1
+  is_empty "$target_replid" && return 1
+  for ((check = 1; check <= failover_guard_catch_up_checks; check++)); do
     # the replica has moved on since its info was read
     replication_info=$(run_local_redis_command info replication) || return 1
     replication_info=$(echo "$replication_info" | tr -d '\r')
-    echo "$replication_info" | grep -q '^master_link_status:up$' || { failover_guard_target_offset=""; return 1; }
-  fi
-  local_offset=$(replication_info_field "$replication_info" slave_repl_offset)
+    echo "$replication_info" | grep -q '^master_link_status:up$' || return 1
+    if replica_reached "$replication_info" "$target_replid" "$target_offset"; then
+      return 0
+    fi
+    if [ "$check" -lt "$failover_guard_catch_up_checks" ]; then
+      sleep_when_ut_mode_false 1
+    fi
+  done
+  return 1
+}
+
+# usage: replica_reached <info replication output of the replica> <replication id> <offset>
+replica_reached() {
+  local local_offset
+  equals "$(replication_info_field "$1" master_replid)" "$2" || return 1
+  local_offset=$(replication_info_field "$1" slave_repl_offset)
   [[ "$local_offset" =~ ^[0-9]+$ ]] || return 1
-  [ "$local_offset" -ge "$failover_guard_target_offset" ]
+  [ "$local_offset" -ge "$3" ]
 }
 
 # returns 0 when the local node holds data it may be promoted with: it is a primary that
