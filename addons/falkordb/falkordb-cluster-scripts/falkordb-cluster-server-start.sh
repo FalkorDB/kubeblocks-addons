@@ -803,7 +803,7 @@ scan_replica_no_failover() {
   # them would never stop being read (redis itself refuses to start on such a loop), while
   # any depth of files that do not is read
   local chain="${2:-$'\n'}"
-  local line key value rest included included_pattern
+  local line key directive value rest included included_pattern
   if [ ! -r "$file" ]; then
     return 0
   fi
@@ -817,7 +817,12 @@ scan_replica_no_failover() {
     case "$value" in
       \"*\"|\'*\') value=${value:1:${#value}-2} ;;
     esac
-    case "${key,,}" in
+    # a directive name may be quoted too
+    directive="$key"
+    case "$directive" in
+      \"*\"|\'*\') directive=${directive:1:${#directive}-2} ;;
+    esac
+    case "${directive,,}" in
       include)
         # the path is everything after the directive; quoted, it may hold spaces
         included_pattern="${line#"${line%%[![:space:]]*}"}"

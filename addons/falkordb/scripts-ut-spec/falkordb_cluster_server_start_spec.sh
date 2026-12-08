@@ -1991,6 +1991,7 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
         'cluster-replica-no-failover YES'
         'Cluster-Replica-No-Failover yes'
         'cluster-slave-no-failover yes'
+      '"cluster-replica-no-failover" yes'
       End
       It "reads a yes written as: $1"
         printf '%s\r\n' "$1" > $redis_template_conf
@@ -2024,7 +2025,7 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
     It "follows a quoted include whose path holds spaces"
       mkdir -p "./nested conf.d"
       echo "cluster-replica-no-failover yes" > "./nested conf.d/10 guard.conf"
-      printf '  include   "./nested conf.d/*.conf"  \r\n' > $redis_extra_conf
+      printf '  "include"   "./nested conf.d/*.conf"  \r\n' > $redis_extra_conf
       load_redis_template_conf
       When call configured_replica_no_failover
       The stdout should eq "yes"
