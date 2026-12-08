@@ -2089,6 +2089,16 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -rf ./nested-data
     End
 
+    It "follows an include of a file named like an option of echo"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/-n
+      printf 'dir ./nested-conf.d\ninclude -n\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
     It "lets a line after an include override the included file"
       mkdir -p ./nested-conf.d
       echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
@@ -2213,6 +2223,16 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       When call local_node_in_sync
       The status should be success
       The contents of file ./primary_asked should eq "10.0.0.1:6379"
+    End
+
+    It "asks a primary with an IPv6 address at its whole address"
+      run_local_redis_command() {
+        printf 'role:slave\r\nmaster_host:fd00::1:2\r\nmaster_port:6379\r\nmaster_link_status:up\r\nslave_repl_offset:500\r\nmaster_replid:idA\r\n'
+      }
+      run_redis_command() { echo "$1 $2" > ./primary_asked; primary_info 500; }
+      When call local_node_in_sync
+      The status should be success
+      The contents of file ./primary_asked should eq "fd00::1:2 6379"
     End
 
     It "is not in sync while the link is up and the replica stays behind its primary"

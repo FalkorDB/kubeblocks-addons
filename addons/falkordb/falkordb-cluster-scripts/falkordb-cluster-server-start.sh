@@ -825,7 +825,7 @@ config_line_argument() {
   case "$argument" in
     \"*\"|\'*\') argument=${argument:1:${#argument}-2} ;;
   esac
-  echo "$argument"
+  printf '%s\n' "$argument"
 }
 
 # usage: scan_replica_no_failover <config file> [files being read]
@@ -902,8 +902,9 @@ configured_replica_no_failover() {
 }
 
 # usage: replication_info_field <info replication output> <field>
+# prints everything after the field's name: an IPv6 master_host holds colons itself
 replication_info_field() {
-  echo "$1" | awk -F: -v field="$2" '$1 == field {print $2; exit}'
+  echo "$1" | awk -v field="$2" 'index($0, field ":") == 1 {print substr($0, length(field) + 2); exit}'
 }
 
 # how many times, a second apart, a replica is checked against one sample of its primary
