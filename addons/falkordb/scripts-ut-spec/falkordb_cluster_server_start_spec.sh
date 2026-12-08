@@ -2025,11 +2025,21 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
     It "follows a quoted include whose path holds spaces"
       mkdir -p "./nested conf.d"
       echo "cluster-replica-no-failover yes" > "./nested conf.d/10 guard.conf"
-      printf '  "include"   "./nested conf.d/*.conf"  \r\n' > $redis_extra_conf
+      printf '  include   "./nested conf.d/*.conf"  \r\n' > $redis_extra_conf
       load_redis_template_conf
       When call configured_replica_no_failover
       The stdout should eq "yes"
       rm -rf "./nested conf.d"
+    End
+
+    It "follows an include whose directive name is quoted"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
+      printf '"include" ./nested-conf.d/10-guard.conf\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
     End
 
     It "reads on past an include that matches no file"
