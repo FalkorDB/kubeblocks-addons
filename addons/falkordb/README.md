@@ -1889,7 +1889,9 @@ no data, and the old primary would then sync from it and drop its own. Every
 server therefore starts with `cluster-replica-no-failover yes`, and the start
 script sets it back to the configured value (`no` unless the database sets it)
 when the pod is a primary that serves slots or a replica whose
-`master_link_status` is `up`. Until then the pod logs that it can not be
+`master_link_status` is `up` and whose replication offset has reached the one
+its primary reported after the link came up (the link is up as soon as a
+partial resync is accepted, before the missed writes have arrived). Until then the pod logs that it can not be
 promoted automatically, and `CONFIG GET cluster-replica-no-failover` reports
 `yes`. A replica that restarts while its primary is gone for good is not
 promoted either, as it never reaches its primary: promote it by hand with

@@ -445,13 +445,20 @@ rejoin_known_peers_by_fqdn() {
 # run a command against the local server; prints the reply and fails on any error reply
 # (-e makes redis-cli exit non-zero on one; the ERR match covers a redis-cli without -e)
 run_local_redis_command() {
+  run_redis_command 127.0.0.1 "$service_port" "$@"
+}
+
+# usage: run_redis_command <host> <port> <command...>
+run_redis_command() {
+  local host="$1" port="$2"
+  shift 2
   local output
   local status
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h 127.0.0.1 -p "$service_port" "$@")
+    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@")
   else
-    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h 127.0.0.1 -p "$service_port" -a "$REDIS_DEFAULT_PASSWORD" "$@")
+    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$REDIS_DEFAULT_PASSWORD" "$@")
   fi
   status=$?
   set_xtrace_when_ut_mode_false
@@ -874,10 +881,48 @@ configured_replica_no_failover() {
   fi
 }
 
+# usage: replication_info_field <info replication output> <field>
+replication_info_field() {
+  echo "$1" | awk -F: -v field="$2" '$1 == field {print $2; exit}'
+}
+
+# The replication offset of the primary the local replica has to reach before it counts as
+# in sync, sampled from the primary once the link to it is up. Empty while there is none.
+failover_guard_target_offset=""
+
+# usage: replica_caught_up <info replication output of the local replica>
+# returns 0 when the link to the primary is up and the replica has applied everything the
+# primary held at a moment after the link came up. The link is up as soon as a partial
+# resync is accepted, before the replica has received the backlog it missed, so the link
+# alone does not show that a restarted replica is no longer behind.
+replica_caught_up() {
+  local replication_info="$1"
+  local primary_host primary_port primary_info local_offset
+  if ! echo "$replication_info" | grep -q '^master_link_status:up$'; then
+    # a new link needs a new sample
+    failover_guard_target_offset=""
+    return 1
+  fi
+  if is_empty "$failover_guard_target_offset"; then
+    primary_host=$(replication_info_field "$replication_info" master_host)
+    primary_port=$(replication_info_field "$replication_info" master_port)
+    primary_info=$(run_redis_command "$primary_host" "$primary_port" info replication) || return 1
+    failover_guard_target_offset=$(replication_info_field "$(echo "$primary_info" | tr -d '\r')" master_repl_offset)
+    [[ "$failover_guard_target_offset" =~ ^[0-9]+$ ]] || { failover_guard_target_offset=""; return 1; }
+    # the replica has moved on since its info was read
+    replication_info=$(run_local_redis_command info replication) || return 1
+    replication_info=$(echo "$replication_info" | tr -d '\r')
+    echo "$replication_info" | grep -q '^master_link_status:up$' || { failover_guard_target_offset=""; return 1; }
+  fi
+  local_offset=$(replication_info_field "$replication_info" slave_repl_offset)
+  [[ "$local_offset" =~ ^[0-9]+$ ]] || return 1
+  [ "$local_offset" -ge "$failover_guard_target_offset" ]
+}
+
 # returns 0 when the local node holds data it may be promoted with: it is a primary that
-# serves slots, or a replica whose link to its primary is up, which it is only after a
-# full or partial sync has finished. Returns 1 for anything else, including a node that
-# can not be read: a replica that is still syncing, one that has not reached its primary
+# serves slots, or a replica that has caught up with its primary (replica_caught_up).
+# Returns 1 for anything else, including a node that can not be read: a replica that is
+# still syncing or receiving the backlog it missed, one that has not reached its primary
 # since it started, and a master that serves no slots (a new or rebuilt pod before it
 # joins its shard).
 local_node_in_sync() {
@@ -886,7 +931,7 @@ local_node_in_sync() {
   replication_info=$(run_local_redis_command info replication) || return 1
   replication_info=$(echo "$replication_info" | tr -d '\r')
   if echo "$replication_info" | grep -q '^role:slave$'; then
-    echo "$replication_info" | grep -q '^master_link_status:up$'
+    replica_caught_up "$replication_info"
     return $?
   fi
   echo "$replication_info" | grep -q '^role:master$' || return 1

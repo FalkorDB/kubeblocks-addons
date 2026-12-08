@@ -2161,18 +2161,57 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
   End
 
   Describe "local_node_in_sync()"
-    replica_info() { printf 'role:slave\r\nmaster_host:10.0.0.1\r\nmaster_link_status:%s\r\n' "$1"; }
+    replica_info() {
+      printf 'role:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\n' "$1" "$2"
+    }
+    primary_info() { printf 'role:master\r\nmaster_repl_offset:%s\r\n' "$1"; }
+    Before 'failover_guard_target_offset=""'
 
     It "is not in sync while the replica's link to its primary is down"
-      run_local_redis_command() { replica_info down; }
+      run_local_redis_command() { replica_info down 500; }
+      run_redis_command() { primary_info 100; }
       When call local_node_in_sync
       The status should be failure
     End
 
-    It "is in sync once the replica's link to its primary is up"
-      run_local_redis_command() { replica_info up; }
+    It "is in sync once the replica has reached the offset of its primary"
+      run_local_redis_command() { replica_info up 500; }
+      run_redis_command() { echo "$1:$2" > ./primary_asked; primary_info 500; }
       When call local_node_in_sync
       The status should be success
+      The contents of file ./primary_asked should eq "10.0.0.1:6379"
+    End
+    After 'rm -f ./primary_asked'
+
+    It "is not in sync while the link is up and the replica is behind its primary"
+      run_local_redis_command() { replica_info up 400; }
+      run_redis_command() { primary_info 500; }
+      When call local_node_in_sync
+      The status should be failure
+      The variable failover_guard_target_offset should eq 500
+    End
+
+    It "is in sync once the replica reaches the offset sampled earlier, though the primary moved on"
+      failover_guard_target_offset=500
+      run_local_redis_command() { replica_info up 500; }
+      run_redis_command() { primary_info 900; }
+      When call local_node_in_sync
+      The status should be success
+    End
+
+    It "samples the primary again after the link went down"
+      failover_guard_target_offset=500
+      run_local_redis_command() { replica_info down 500; }
+      When call local_node_in_sync
+      The status should be failure
+      The variable failover_guard_target_offset should eq ""
+    End
+
+    It "is not in sync when the primary can not be asked for its offset"
+      run_local_redis_command() { replica_info up 500; }
+      run_redis_command() { return 1; }
+      When call local_node_in_sync
+      The status should be failure
     End
 
     It "is not in sync as a master that serves no slots"
@@ -2194,7 +2233,8 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
     End
 
     It "is not in sync when the replication info can not be read, whatever it printed"
-      run_local_redis_command() { printf 'role:slave\r\nmaster_link_status:up\r\n'; return 1; }
+      run_local_redis_command() { replica_info up 500; return 1; }
+      run_redis_command() { primary_info 100; }
       When call local_node_in_sync
       The status should be failure
     End
