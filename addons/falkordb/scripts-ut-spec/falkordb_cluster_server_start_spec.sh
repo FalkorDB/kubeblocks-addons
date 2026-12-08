@@ -1239,6 +1239,24 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
         The stdout should include "FalkorDB server is ready, continue to scale out replica"
         The stderr should include "Failed to get the cluster id of the primary node falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc:6379"
       End
+
+      It "keeps a node that is a replica already running, so it can be promoted by hand"
+        local_node_is_replica() { return 0; }
+        shutdown_redis_server() { echo "shutdown called"; }
+        When run scale_redis_cluster_replica
+        The status should be success
+        The stdout should include "can not be reached, keep falkordb-shard-sxj-1 running as its replica"
+        The stdout should not include "shutdown called"
+      End
+
+      It "still shuts down a rebuilt instance that can not reach the primary"
+        local_node_is_replica() { return 0; }
+        is_rebuild_instance() { return 0; }
+        When run scale_redis_cluster_replica
+        The status should be failure
+        The stdout should include "FalkorDB server is ready, continue to scale out replica"
+        The stderr should include "Failed to get the cluster id of the primary node"
+      End
     End
 
     Context "when failed to add current node as replica"
@@ -1564,6 +1582,32 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
           The stdout should include "All primary nodes have been successfully met"
         End
       End
+    End
+  End
+
+  Describe "local_node_is_replica()"
+    It "is a replica when its own view says so"
+      get_cluster_nodes_info() {
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-0 master,fail - 0 0 1 disconnected 0-5460"
+        echo "bbb 10.0.0.3:6379@16379,shard-abc-1 myself,slave aaa 0 0 1 connected"
+      }
+      When call local_node_is_replica
+      The status should be success
+    End
+
+    It "is not a replica as a master"
+      get_cluster_nodes_info() {
+        echo "bbb 10.0.0.3:6379@16379,shard-abc-1 myself,master - 0 0 0 connected"
+        echo "ccc 10.0.0.4:6379@16379,shard-abc-2 slave aaa 0 0 1 connected"
+      }
+      When call local_node_is_replica
+      The status should be failure
+    End
+
+    It "is not a replica when its view can not be read"
+      get_cluster_nodes_info() { return 1; }
+      When call local_node_is_replica
+      The status should be failure
     End
   End
 

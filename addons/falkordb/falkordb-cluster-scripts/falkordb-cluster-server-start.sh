@@ -500,6 +500,14 @@ local_node_role_is_settled() {
     END {exit !settled}'
 }
 
+# returns 0 when the local node is a replica by its own view of the cluster, 1 when it is
+# not or its view can not be read
+local_node_is_replica() {
+  local local_nodes_info
+  local_nodes_info=$(get_cluster_nodes_info "127.0.0.1" "$service_port" 2>/dev/null) || return 1
+  echo "$local_nodes_info" | awk '$3 ~ /myself/ && $3 ~ /slave/ {found = 1} END {exit !found}'
+}
+
 # usage: repair_partially_joined_secondary <primary_node_id>
 # A secondary that met the cluster but did not finish joining (an add-node attempt that
 # stopped half way, or a cluster it knew before) is "not empty" to every later add-node.
@@ -683,6 +691,15 @@ scale_redis_cluster_replica() {
   primary_node_cluster_id=$(get_cluster_id_with_retry "$primary_node_endpoint" "$primary_node_port")
   status=$?
   if is_empty "$primary_node_cluster_id" || [ $status -ne 0 ]; then
+    # A node that is a replica already, by its own cluster state, needs nothing from this
+    # join: it finds its primary again by itself when that comes back. Restarting it would
+    # not bring the primary back either, and with automatic failover held back until it is
+    # in sync, a server that keeps restarting could not be promoted by hand
+    # (CLUSTER FAILOVER TAKEOVER) when the primary is gone for good.
+    if ! is_rebuild_instance && local_node_is_replica; then
+      echo "The primary node $primary_node_endpoint_with_port can not be reached, keep $CURRENT_POD_NAME running as its replica"
+      exit 0
+    fi
     echo "Failed to get the cluster id of the primary node $primary_node_endpoint_with_port, sleep 30s for waiting next pod to start" >&2
     sleep 30s
     shutdown_redis_server "$service_port"
