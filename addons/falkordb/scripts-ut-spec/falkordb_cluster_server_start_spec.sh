@@ -2031,8 +2031,8 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -rf "./nested conf.d"
     End
 
-    It "ignores an include that matches no file"
-      printf 'cluster-replica-no-failover yes\ninclude ./no-such-dir/*.conf\n' > $redis_extra_conf
+    It "reads on past an include that matches no file"
+      printf 'include ./no-such-dir/*.conf\ncluster-replica-no-failover yes\n' > $redis_extra_conf
       load_redis_template_conf
       When call configured_replica_no_failover
       The stdout should eq "yes"
