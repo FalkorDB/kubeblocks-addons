@@ -815,19 +815,34 @@ scale_redis_cluster_replica() {
   done
 }
 
+# usage: config_line_argument <config line> <its directive as written>
+# prints everything after the directive, without the quotes around it: a path may hold spaces
+config_line_argument() {
+  local argument="${1#"${1%%[![:space:]]*}"}"
+  argument="${argument#"$2"}"
+  argument="${argument#"${argument%%[![:space:]]*}"}"
+  argument="${argument%"${argument##*[![:space:]]}"}"
+  case "$argument" in
+    \"*\"|\'*\') argument=${argument:1:${#argument}-2} ;;
+  esac
+  echo "$argument"
+}
+
 # usage: scan_replica_no_failover <config file> [files being read]
 # Reads a redis config file the way the server does, top to bottom and into each file it
 # includes (an include may be a glob) at the point of the include, and leaves the last
 # cluster-replica-no-failover it finds in scanned_replica_no_failover. redis.conf may
 # quote a value and end lines with CRLF; directive names and yes/no are case-insensitive,
-# and cluster-slave-no-failover is the directive's old name.
+# and cluster-slave-no-failover is the directive's old name. The server changes to a
+# directory as soon as it reads its dir directive, so a relative include after one is
+# looked up there: scanned_dir follows it.
 scan_replica_no_failover() {
   local file="$1"
   # the files whose reading led here, each between newlines: a file that includes one of
   # them would never stop being read (redis itself refuses to start on such a loop), while
   # any depth of files that do not is read
   local chain="${2:-$'\n'}"
-  local line key directive value rest included included_pattern
+  local line key directive value rest included included_pattern new_dir
   if [ ! -r "$file" ]; then
     return 0
   fi
@@ -848,19 +863,22 @@ scan_replica_no_failover() {
     esac
     case "${directive,,}" in
       include)
-        # the path is everything after the directive; quoted, it may hold spaces
-        included_pattern="${line#"${line%%[![:space:]]*}"}"
-        included_pattern="${included_pattern#"$key"}"
-        included_pattern="${included_pattern#"${included_pattern%%[![:space:]]*}"}"
-        included_pattern="${included_pattern%"${included_pattern##*[![:space:]]}"}"
-        case "$included_pattern" in
-          \"*\"|\'*\') included_pattern=${included_pattern:1:${#included_pattern}-2} ;;
-        esac
+        included_pattern=$(config_line_argument "$line" "$key")
+        if [[ "$included_pattern" != /* ]] && ! is_empty "$scanned_dir"; then
+          included_pattern="$scanned_dir/$included_pattern"
+        fi
         # compgen expands a glob as redis does, and prints a plain path when it exists.
         # redis loads the matches in alphabetical order and the last value wins
         while IFS= read -r included; do
           scan_replica_no_failover "$included" "$chain"
         done < <(compgen -G "$included_pattern" | LC_ALL=C sort)
+        ;;
+      dir)
+        new_dir=$(config_line_argument "$line" "$key")
+        if [[ "$new_dir" != /* ]] && ! is_empty "$scanned_dir"; then
+          new_dir="$scanned_dir/$new_dir"
+        fi
+        scanned_dir="$new_dir"
         ;;
       cluster-replica-no-failover|cluster-slave-no-failover)
         scanned_replica_no_failover="${value,,}"
@@ -874,6 +892,7 @@ scan_replica_no_failover() {
 # there is one (load_redis_template_conf) and everything else is appended after them.
 configured_replica_no_failover() {
   scanned_replica_no_failover=""
+  scanned_dir=""
   scan_replica_no_failover "$redis_real_conf"
   if equals "$scanned_replica_no_failover" "yes"; then
     echo "yes"
@@ -969,10 +988,16 @@ local_node_in_sync() {
 # it runs with the value the database is configured with, also through a later resync. A manual failover (the
 # switchover action) is not held back by the setting.
 # returns 0 once the configured value is in place, 1 while the node has to wait.
+# The configured value is the one read before the server started
+# (desired_replica_no_failover): a CONFIG REWRITE while the guard is on writes the guard's
+# own yes into redis.conf, which is not what the database is configured with.
+desired_replica_no_failover=""
 allow_failover_if_in_sync() {
-  local configured
+  local configured="$desired_replica_no_failover"
   local output
-  configured=$(configured_replica_no_failover)
+  if is_empty "$configured"; then
+    configured=$(configured_replica_no_failover)
+  fi
   if equals "$configured" "yes"; then
     echo "cluster-replica-no-failover is configured as yes, leave it"
     return 0
@@ -1397,6 +1422,8 @@ init_environment
 load_redis_cluster_common_utils
 parse_redis_cluster_shard_announce_addr
 build_redis_conf
+# read before the server starts and can rewrite redis.conf
+desired_replica_no_failover=$(configured_replica_no_failover)
 # TODO: move to memberJoin action in the future
 join_shard_then_allow_failover &
 start_redis_server

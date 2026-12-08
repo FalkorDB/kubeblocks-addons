@@ -2069,6 +2069,26 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -rf ./nested-conf.d
     End
 
+    It "looks a relative include up in the directory a dir directive before it names"
+      mkdir -p "./nested data/sub"
+      echo "cluster-replica-no-failover yes" > "./nested data/sub/guard.conf"
+      printf 'dir "./nested data"\ndir sub\ninclude ./guard.conf\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf "./nested data"
+    End
+
+    It "does not look a relative include up in a directory named after it"
+      mkdir -p ./nested-data
+      echo "cluster-replica-no-failover yes" > ./nested-data/guard.conf
+      printf 'include ./guard.conf\ndir ./nested-data\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+      rm -rf ./nested-data
+    End
+
     It "lets a line after an include override the included file"
       mkdir -p ./nested-conf.d
       echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
@@ -2309,6 +2329,16 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       echo "$*" >> ./config_set_calls
       echo "OK"
     }
+
+    It "uses the value read before the server started, not what redis.conf says by now"
+      desired_replica_no_failover="no"
+      echo "cluster-replica-no-failover yes" > $redis_real_conf
+      local_node_in_sync() { return 0; }
+      When call allow_failover_if_in_sync
+      The status should be success
+      The stdout should include "set cluster-replica-no-failover no"
+      The contents of file ./config_set_calls should eq "config set cluster-replica-no-failover no"
+    End
 
     It "leaves the guard on while the node is not in sync"
       local_node_in_sync() { return 1; }
