@@ -35,6 +35,8 @@ redis_server_process_name="redis-server"
 redis_server_launcher_pid=""
 pending_server_signal=""
 proc_root="/proc"
+# how often the start script checks whether the node may be promoted yet
+failover_guard_poll_second=5
 # how long the start script waits for known peers to come up after a full restart
 rejoin_peer_max_attempts=12
 rejoin_peer_retry_delay_second=5
@@ -789,6 +791,87 @@ scale_redis_cluster_replica() {
   done
 }
 
+# The value of cluster-replica-no-failover the database is configured with: the last one
+# in redis.conf, "no" when it sets none.
+configured_replica_no_failover() {
+  local value
+  value=$(awk '$1 == "cluster-replica-no-failover" {v = $2} END {print v}' "$redis_real_conf" 2>/dev/null)
+  if equals "$value" "yes"; then
+    echo "yes"
+  else
+    echo "no"
+  fi
+}
+
+# returns 0 when the local node holds data it may be promoted with: it is a primary that
+# serves slots, or a replica whose link to its primary is up, which it is only after a
+# full or partial sync has finished. Returns 1 for anything else, including a node that
+# can not be read: a replica that is still syncing, one that has not reached its primary
+# since it started, and a master that serves no slots (a new or rebuilt pod before it
+# joins its shard).
+local_node_in_sync() {
+  local replication_info
+  local local_nodes_info
+  replication_info=$(run_local_redis_command info replication | tr -d '\r') || return 1
+  if echo "$replication_info" | grep -q '^role:slave$'; then
+    echo "$replication_info" | grep -q '^master_link_status:up$'
+    return $?
+  fi
+  echo "$replication_info" | grep -q '^role:master$' || return 1
+  local_nodes_info=$(get_cluster_nodes_info "127.0.0.1" "$service_port" 2>/dev/null) || return 1
+  # fields 9 and later are the slots a node serves
+  echo "$local_nodes_info" | awk '$3 ~ /myself/ && $3 ~ /master/ && NF > 8 {found = 1} END {exit !found}'
+}
+
+# The server is started with cluster-replica-no-failover yes (build_redis_server_start_cmd).
+# With cluster-replica-validity-factor 0 a replica stands for election as soon as its
+# primary is marked failed, however little of the data it holds: a rebuilt pod that was
+# still receiving its first full sync won the election when the primary went quiet for
+# cluster-node-timeout, and the primary then synced from it and dropped its data. So a
+# node may not be promoted until it has been in sync once since it started; from then on
+# it runs with the value the database is configured with. A manual failover (the
+# switchover action) is not held back by the setting.
+# returns 0 once the configured value is in place, 1 while the node has to wait.
+allow_failover_if_in_sync() {
+  local configured
+  local output
+  configured=$(configured_replica_no_failover)
+  if equals "$configured" "yes"; then
+    echo "cluster-replica-no-failover is configured as yes, leave it"
+    return 0
+  fi
+  local_node_in_sync || return 1
+  if ! output=$(run_local_redis_command config set cluster-replica-no-failover "$configured"); then
+    # on stdout: allow_failover_once_in_sync drops the poll's stderr
+    echo "Failed to set cluster-replica-no-failover $configured: $output"
+    return 1
+  fi
+  echo "Node $CURRENT_POD_NAME is in sync, set cluster-replica-no-failover $configured"
+  return 0
+}
+
+allow_failover_once_in_sync() {
+  echo "Node $CURRENT_POD_NAME can not be promoted automatically until it is in sync"
+  # the poll runs for as long as a full sync takes, and the helpers it calls switch
+  # tracing back on; keep its trace out of the log
+  while ! allow_failover_if_in_sync; do
+    sleep_when_ut_mode_false "$failover_guard_poll_second"
+  done 2>/dev/null
+}
+
+# Join the shard, then lift the failover guard. scale_redis_cluster_replica exits rather
+# than returns, so it runs as a job of its own; when it fails it has shut the server
+# down, and there is nothing left to lift.
+join_shard_then_allow_failover() {
+  local status=0
+  scale_redis_cluster_replica &
+  wait $! || status=$?
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
+  allow_failover_once_in_sync
+}
+
 scale_out_replica_send_meet() {
   local node_endpoint_to_meet="$1"
   local node_port_to_meet="$2"
@@ -1046,7 +1129,10 @@ parse_redis_cluster_shard_announce_addr() {
 build_redis_server_start_cmd() {
   local module_path="${1:-/var/lib/falkordb/bin}"
   local extra_module_args="${FALKORDB_EXTRA_MODULES_ARGS:-}"
-  local exec_cmd="redis-server /etc/redis/redis.conf"
+  # The server starts unable to stand for election; allow_failover_once_in_sync lifts
+  # that once the node holds data it may be promoted with. An option on the command
+  # line overrides redis.conf, so the guard is in place before the first cluster tick.
+  local exec_cmd="redis-server /etc/redis/redis.conf --cluster-replica-no-failover yes"
   if [ -f "${module_path}/falkordb.so" ]; then
     exec_cmd="$exec_cmd --loadmodule ${module_path}/falkordb.so ${FALKORDB_ARGS} ${extra_module_args}"
   fi
@@ -1173,5 +1259,5 @@ load_redis_cluster_common_utils
 parse_redis_cluster_shard_announce_addr
 build_redis_conf
 # TODO: move to memberJoin action in the future
-scale_redis_cluster_replica &
+join_shard_then_allow_failover &
 start_redis_server

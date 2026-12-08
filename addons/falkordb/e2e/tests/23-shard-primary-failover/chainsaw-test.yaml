@@ -78,6 +78,15 @@ spec:
                 [ "$secondaries" = "3" ] || { echo "expected 3 secondaries" >&2; exit 1; }
               '
 
+              # Every server starts unable to stand for election and the start
+              # script lifts that once the node is in sync. A node left with the
+              # guard on would never take over, so check it is off everywhere
+              # before a primary is stalled.
+              for p in $(fdb_sharding_pods "$NAMESPACE" fdb-shfo shard); do
+                fdb_retry "$p to allow automatic failover" \
+                  fdb_assert_config "$NAMESPACE" "$p" cluster-replica-no-failover no
+              done
+
               # Enough keys that the killed shard is guaranteed to own some.
               fdb_write_keys "$NAMESPACE" "$pod" e2e-shfo 200
               fdb_verify_keys "$NAMESPACE" "$pod" e2e-shfo 200

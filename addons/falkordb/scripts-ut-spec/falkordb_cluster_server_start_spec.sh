@@ -1953,7 +1953,168 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -f "$module_dir/falkordb.so"
       When call build_redis_server_start_cmd "$module_dir"
       The status should be success
-      The stdout should eq "redis-server /etc/redis/redis.conf"
+      The stdout should eq "redis-server /etc/redis/redis.conf --cluster-replica-no-failover yes"
+    End
+
+    It "starts the server unable to stand for election, ahead of the module args"
+      export FALKORDB_ARGS="THREAD_COUNT 4"
+      When call build_redis_server_start_cmd "$module_dir"
+      The status should be success
+      The stdout should start with "redis-server /etc/redis/redis.conf --cluster-replica-no-failover yes --loadmodule "
+    End
+  End
+
+  Describe "configured_replica_no_failover()"
+    After 'rm -f $redis_real_conf'
+
+    It "is no when redis.conf does not set it"
+      echo "cluster-node-timeout 30000" > $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+    End
+
+    It "is no when there is no redis.conf"
+      rm -f $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+    End
+
+    It "takes the last value in redis.conf"
+      printf 'cluster-replica-no-failover no\ncluster-replica-no-failover yes\n' > $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+  End
+
+  Describe "local_node_in_sync()"
+    replica_info() { printf 'role:slave\r\nmaster_host:10.0.0.1\r\nmaster_link_status:%s\r\n' "$1"; }
+
+    It "is not in sync while the replica's link to its primary is down"
+      run_local_redis_command() { replica_info down; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is in sync once the replica's link to its primary is up"
+      run_local_redis_command() { replica_info up; }
+      When call local_node_in_sync
+      The status should be success
+    End
+
+    It "is not in sync as a master that serves no slots"
+      run_local_redis_command() { printf 'role:master\r\nconnected_slaves:0\r\n'; }
+      get_cluster_nodes_info() {
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-1 myself,master - 0 0 0 connected"
+      }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is in sync as a master that serves slots"
+      run_local_redis_command() { printf 'role:master\r\nconnected_slaves:1\r\n'; }
+      get_cluster_nodes_info() {
+        echo "bbb 10.0.0.3:6379@16379,shard-abc-1 slave aaa 0 0 1 connected"
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-0 myself,master - 0 0 1 connected 0-5460"
+      }
+      When call local_node_in_sync
+      The status should be success
+    End
+
+    It "is not in sync when the server does not answer"
+      run_local_redis_command() { echo "LOADING Redis is loading the dataset in memory"; return 1; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync when the cluster view can not be read"
+      run_local_redis_command() { printf 'role:master\r\n'; }
+      get_cluster_nodes_info() { return 1; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+  End
+
+  Describe "allow_failover_if_in_sync()"
+    setup() {
+      CURRENT_POD_NAME="shard-abc-1"
+      echo "cluster-node-timeout 30000" > $redis_real_conf
+      rm -f ./config_set_calls
+    }
+    Before 'setup'
+    After 'rm -f $redis_real_conf ./config_set_calls'
+
+    run_local_redis_command() {
+      echo "$*" >> ./config_set_calls
+      echo "OK"
+    }
+
+    It "leaves the guard on while the node is not in sync"
+      local_node_in_sync() { return 1; }
+      When call allow_failover_if_in_sync
+      The status should be failure
+      The path ./config_set_calls should not be exist
+    End
+
+    It "sets the configured value once the node is in sync"
+      local_node_in_sync() { return 0; }
+      When call allow_failover_if_in_sync
+      The status should be success
+      The stdout should include "set cluster-replica-no-failover no"
+      The contents of file ./config_set_calls should eq "config set cluster-replica-no-failover no"
+    End
+
+    It "keeps a configured yes without waiting for the node"
+      echo "cluster-replica-no-failover yes" >> $redis_real_conf
+      local_node_in_sync() { return 1; }
+      When call allow_failover_if_in_sync
+      The status should be success
+      The stdout should include "configured as yes"
+      The path ./config_set_calls should not be exist
+    End
+
+    It "waits again when the value can not be set"
+      local_node_in_sync() { return 0; }
+      run_local_redis_command() { echo "ERR not now"; return 1; }
+      When call allow_failover_if_in_sync
+      The status should be failure
+      The stdout should include "Failed to set cluster-replica-no-failover no: ERR not now"
+    End
+  End
+
+  Describe "allow_failover_once_in_sync()"
+    Before 'CURRENT_POD_NAME="shard-abc-1"; rm -f ./poll_count'
+    After 'rm -f ./poll_count'
+
+    It "polls until the node is in sync"
+      allow_failover_if_in_sync() {
+        echo x >> ./poll_count
+        [ "$(grep -c x ./poll_count)" -ge 3 ]
+      }
+      When call allow_failover_once_in_sync
+      The status should be success
+      The stdout should include "can not be promoted automatically until it is in sync"
+      The contents of file ./poll_count should eq "x
+x
+x"
+    End
+  End
+
+  Describe "join_shard_then_allow_failover()"
+    It "lifts the guard after the node joined its shard"
+      scale_redis_cluster_replica() { echo "joined"; exit 0; }
+      allow_failover_once_in_sync() { echo "lifted"; }
+      When call join_shard_then_allow_failover
+      The status should be success
+      The line 1 of stdout should eq "joined"
+      The line 2 of stdout should eq "lifted"
+    End
+
+    It "leaves the guard on when the join failed"
+      scale_redis_cluster_replica() { echo "join failed"; exit 1; }
+      allow_failover_once_in_sync() { echo "lifted"; }
+      When call join_shard_then_allow_failover
+      The status should eq 1
+      The stdout should eq "join failed"
     End
   End
 
