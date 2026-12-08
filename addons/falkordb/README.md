@@ -1894,7 +1894,9 @@ promoted automatically, and `CONFIG GET cluster-replica-no-failover` reports
 `yes`. A replica that restarts while its primary is gone for good is not
 promoted either, as it never reaches its primary: promote it by hand with
 `CLUSTER FAILOVER TAKEOVER`. A switchover is a manual failover and is not held
-back.
+back. The guard covers a server's first sync only: once lifted it stays lifted
+until the server restarts, so a replica that was in sync, lost its link and is
+part-way through a later full resync can still be promoted.
 
 `cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
 to 5 s; to change it on a database that still runs with that (check with

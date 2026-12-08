@@ -82,7 +82,9 @@ spec:
               # script lifts that once the node is in sync. A node left with the
               # guard on would never take over, so check it is off everywhere
               # before a primary is stalled.
-              for p in $(fdb_sharding_pods "$NAMESPACE" fdb-shfo shard); do
+              shard_pods="$(fdb_sharding_pods "$NAMESPACE" fdb-shfo shard)"
+              [ -n "$shard_pods" ] || { fdb_fail "no shard pods to check the failover guard on"; exit 1; }
+              for p in $shard_pods; do
                 fdb_retry "$p to allow automatic failover" \
                   fdb_assert_config "$NAMESPACE" "$p" cluster-replica-no-failover no
               done

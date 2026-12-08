@@ -791,11 +791,20 @@ scale_redis_cluster_replica() {
   done
 }
 
-# The value of cluster-replica-no-failover the database is configured with: the last one
-# in redis.conf, "no" when it sets none.
+# The value of cluster-replica-no-failover the database is configured with, "no" when it
+# sets none. redis.conf starts with an include of the template and of the extra config when
+# there is one (load_redis_template_conf) and everything else is appended after them, so
+# the files are read in that order and the last value wins, as it does for the server.
 configured_replica_no_failover() {
   local value
-  value=$(awk '$1 == "cluster-replica-no-failover" {v = $2} END {print v}' "$redis_real_conf" 2>/dev/null)
+  local conf
+  local config_files=()
+  for conf in "$redis_template_conf" "$redis_extra_conf" "$redis_real_conf"; do
+    [ -f "$conf" ] && config_files+=("$conf")
+  done
+  if [ ${#config_files[@]} -gt 0 ]; then
+    value=$(awk '$1 == "cluster-replica-no-failover" {v = $2} END {print v}' "${config_files[@]}" 2>/dev/null)
+  fi
   if equals "$value" "yes"; then
     echo "yes"
   else
@@ -812,15 +821,21 @@ configured_replica_no_failover() {
 local_node_in_sync() {
   local replication_info
   local local_nodes_info
-  replication_info=$(run_local_redis_command info replication | tr -d '\r') || return 1
+  replication_info=$(run_local_redis_command info replication) || return 1
+  replication_info=$(echo "$replication_info" | tr -d '\r')
   if echo "$replication_info" | grep -q '^role:slave$'; then
     echo "$replication_info" | grep -q '^master_link_status:up$'
     return $?
   fi
   echo "$replication_info" | grep -q '^role:master$' || return 1
   local_nodes_info=$(get_cluster_nodes_info "127.0.0.1" "$service_port" 2>/dev/null) || return 1
-  # fields 9 and later are the slots a node serves
-  echo "$local_nodes_info" | awk '$3 ~ /myself/ && $3 ~ /master/ && NF > 8 {found = 1} END {exit !found}'
+  # fields 9 and later are the slots a node serves, and the [slot-<-id] markers of slots
+  # it is migrating or importing, which it does not own
+  echo "$local_nodes_info" | awk '
+    $3 ~ /myself/ && $3 ~ /master/ {
+      for (i = 9; i <= NF; i++) if ($i ~ /^[0-9]+(-[0-9]+)?$/) found = 1
+    }
+    END {exit !found}'
 }
 
 # The server is started with cluster-replica-no-failover yes (build_redis_server_start_cmd).
@@ -829,7 +844,7 @@ local_node_in_sync() {
 # still receiving its first full sync won the election when the primary went quiet for
 # cluster-node-timeout, and the primary then synced from it and dropped its data. So a
 # node may not be promoted until it has been in sync once since it started; from then on
-# it runs with the value the database is configured with. A manual failover (the
+# it runs with the value the database is configured with, also through a later resync. A manual failover (the
 # switchover action) is not held back by the setting.
 # returns 0 once the configured value is in place, 1 while the node has to wait.
 allow_failover_if_in_sync() {
@@ -860,14 +875,16 @@ allow_failover_once_in_sync() {
 }
 
 # Join the shard, then lift the failover guard. scale_redis_cluster_replica exits rather
-# than returns, so it runs as a job of its own; when it fails it has shut the server
-# down, and there is nothing left to lift.
+# than returns, so it runs as a job of its own. The guard is waited on however the join
+# ended: it gives up on a server that takes longer to load its data than it waits for,
+# and that server still has to be allowed to fail over once it is in sync. When the join
+# shut the server down instead, the container exits and takes this wait with it.
 join_shard_then_allow_failover() {
   local status=0
   scale_redis_cluster_replica &
   wait $! || status=$?
   if [ "$status" -ne 0 ]; then
-    return "$status"
+    echo "Joining the shard ended with status $status, still waiting for the node to be in sync"
   fi
   allow_failover_once_in_sync
 }

@@ -1965,7 +1965,40 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
   End
 
   Describe "configured_replica_no_failover()"
-    After 'rm -f $redis_real_conf'
+    conf_setup() {
+      saved_template_conf="$redis_template_conf"
+      redis_template_conf="./redis-template.conf"
+      rm -f $redis_real_conf $redis_extra_conf $redis_template_conf
+    }
+    conf_cleanup() {
+      rm -f $redis_real_conf $redis_extra_conf $redis_template_conf
+      redis_template_conf="$saved_template_conf"
+    }
+    Before 'conf_setup'
+    After 'conf_cleanup'
+
+    It "reads the template that redis.conf includes"
+      echo "cluster-replica-no-failover yes" > $redis_template_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
+    It "lets the extra config override the template"
+      echo "cluster-replica-no-failover yes" > $redis_template_conf
+      echo "cluster-replica-no-failover no" > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+    End
+
+    It "lets a line appended to redis.conf override the included files"
+      echo "cluster-replica-no-failover no" > $redis_template_conf
+      load_redis_template_conf
+      echo "cluster-replica-no-failover yes" >> $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
 
     It "is no when redis.conf does not set it"
       echo "cluster-node-timeout 30000" > $redis_real_conf
@@ -2006,6 +2039,21 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       get_cluster_nodes_info() {
         echo "aaa 10.0.0.2:6379@16379,shard-abc-1 myself,master - 0 0 0 connected"
       }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync as a master that only has slots being imported"
+      run_local_redis_command() { printf 'role:master\r\nconnected_slaves:0\r\n'; }
+      get_cluster_nodes_info() {
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-1 myself,master - 0 0 0 connected [93-<-bbb] [77->-ccc]"
+      }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync when the replication info can not be read, whatever it printed"
+      run_local_redis_command() { printf 'role:slave\r\nmaster_link_status:up\r\n'; return 1; }
       When call local_node_in_sync
       The status should be failure
     End
@@ -2109,12 +2157,15 @@ x"
       The line 2 of stdout should eq "lifted"
     End
 
-    It "leaves the guard on when the join failed"
-      scale_redis_cluster_replica() { echo "join failed"; exit 1; }
+    It "still waits for the node to be in sync when the join gave up"
+      # the join stops waiting for a server that is still loading its data, and leaves it running
+      scale_redis_cluster_replica() { echo "FalkorDB server is not ready"; exit 1; }
       allow_failover_once_in_sync() { echo "lifted"; }
       When call join_shard_then_allow_failover
-      The status should eq 1
-      The stdout should eq "join failed"
+      The status should be success
+      The line 1 of stdout should eq "FalkorDB server is not ready"
+      The line 2 of stdout should include "ended with status 1"
+      The line 3 of stdout should eq "lifted"
     End
   End
 
