@@ -2021,6 +2021,30 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -rf ./nested-conf.d
     End
 
+    It "follows includes however deep they go"
+      mkdir -p ./nested-conf.d
+      for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        echo "include ./nested-conf.d/$((i + 1)).conf" > ./nested-conf.d/$i.conf
+      done
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/13.conf
+      echo "include ./nested-conf.d/1.conf" > $redis_template_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "reads a file again when two files include it"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/shared.conf
+      printf 'include ./nested-conf.d/shared.conf\ncluster-replica-no-failover no\n' > $redis_template_conf
+      echo "include ./nested-conf.d/shared.conf" > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
     It "stops on files that include each other"
       echo "include $redis_extra_conf" > $redis_template_conf
       printf 'cluster-replica-no-failover yes\ninclude %s\n' "$redis_template_conf" > $redis_extra_conf

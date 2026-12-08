@@ -791,7 +791,7 @@ scale_redis_cluster_replica() {
   done
 }
 
-# usage: scan_replica_no_failover <config file> [depth]
+# usage: scan_replica_no_failover <config file> [files being read]
 # Reads a redis config file the way the server does, top to bottom and into each file it
 # includes (an include may be a glob) at the point of the include, and leaves the last
 # cluster-replica-no-failover it finds in scanned_replica_no_failover. redis.conf may
@@ -799,12 +799,18 @@ scale_redis_cluster_replica() {
 # and cluster-slave-no-failover is the directive's old name.
 scan_replica_no_failover() {
   local file="$1"
-  local depth="${2:-0}"
+  # the files whose reading led here, each between newlines: a file that includes one of
+  # them would never stop being read (redis itself refuses to start on such a loop), while
+  # any depth of files that do not is read
+  local chain="${2:-$'\n'}"
   local line key value rest included
-  # an include loop would otherwise never end; redis itself refuses to start on one
-  if [ ! -r "$file" ] || [ "$depth" -gt 8 ]; then
+  if [ ! -r "$file" ]; then
     return 0
   fi
+  case "$chain" in
+    *$'\n'"$file"$'\n'*) return 0 ;;
+  esac
+  chain="$chain$file"$'\n'
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
     read -r key value rest <<< "$line" || true
@@ -815,7 +821,7 @@ scan_replica_no_failover() {
       include)
         # unquoted on purpose: the shell expands a glob as redis does
         for included in $value; do
-          scan_replica_no_failover "$included" $((depth + 1))
+          scan_replica_no_failover "$included" "$chain"
         done
         ;;
       cluster-replica-no-failover|cluster-slave-no-failover)
