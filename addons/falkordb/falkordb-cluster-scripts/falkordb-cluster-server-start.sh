@@ -856,10 +856,11 @@ scan_replica_no_failover() {
         case "$included_pattern" in
           \"*\"|\'*\') included_pattern=${included_pattern:1:${#included_pattern}-2} ;;
         esac
-        # compgen expands a glob as redis does, and prints a plain path when it exists
+        # compgen expands a glob as redis does, and prints a plain path when it exists.
+        # redis loads the matches in alphabetical order and the last value wins
         while IFS= read -r included; do
           scan_replica_no_failover "$included" "$chain"
-        done < <(compgen -G "$included_pattern")
+        done < <(compgen -G "$included_pattern" | LC_ALL=C sort)
         ;;
       cluster-replica-no-failover|cluster-slave-no-failover)
         scanned_replica_no_failover="${value,,}"

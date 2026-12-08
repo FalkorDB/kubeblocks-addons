@@ -2057,6 +2057,18 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -rf ./nested-conf.d
     End
 
+    It "reads the files a glob matches in alphabetical order, whatever order they are listed in"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover no" > ./nested-conf.d/10-no.conf
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/20-yes.conf
+      echo "include ./nested-conf.d/*.conf" > $redis_extra_conf
+      load_redis_template_conf
+      compgen() { printf '%s\n' ./nested-conf.d/20-yes.conf ./nested-conf.d/10-no.conf; }
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
     It "lets a line after an include override the included file"
       mkdir -p ./nested-conf.d
       echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
