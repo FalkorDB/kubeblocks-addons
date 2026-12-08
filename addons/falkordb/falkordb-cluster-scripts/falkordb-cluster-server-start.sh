@@ -803,7 +803,15 @@ configured_replica_no_failover() {
     [ -f "$conf" ] && config_files+=("$conf")
   done
   if [ ${#config_files[@]} -gt 0 ]; then
-    value=$(awk '$1 == "cluster-replica-no-failover" {v = $2} END {print v}' "${config_files[@]}" 2>/dev/null)
+    # redis.conf may quote a value and end lines with CRLF; directive names and yes/no
+    # are case-insensitive, and cluster-slave-no-failover is the directive's old name
+    value=$(awk '{ sub(/\r$/, "") }
+      (tolower($1) == "cluster-replica-no-failover" || tolower($1) == "cluster-slave-no-failover") {
+        v = $2
+        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+        c = tolower(v)
+      }
+      END { print c }' "${config_files[@]}" 2>/dev/null)
   fi
   if equals "$value" "yes"; then
     echo "yes"

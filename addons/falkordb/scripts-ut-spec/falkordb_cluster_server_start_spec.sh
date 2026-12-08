@@ -1984,6 +1984,22 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       The stdout should eq "yes"
     End
 
+    Describe "with a value redis reads as yes"
+      Parameters
+        'cluster-replica-no-failover "yes"'
+        "cluster-replica-no-failover 'yes'"
+        'cluster-replica-no-failover YES'
+        'Cluster-Replica-No-Failover yes'
+        'cluster-slave-no-failover yes'
+      End
+      It "reads a yes written as: $1"
+        printf '%s\r\n' "$1" > $redis_template_conf
+        load_redis_template_conf
+        When call configured_replica_no_failover
+        The stdout should eq "yes"
+      End
+    End
+
     It "lets the extra config override the template"
       echo "cluster-replica-no-failover yes" > $redis_template_conf
       echo "cluster-replica-no-failover no" > $redis_extra_conf
