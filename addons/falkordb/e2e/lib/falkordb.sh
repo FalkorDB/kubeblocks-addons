@@ -983,6 +983,16 @@ fdb_sharding_pods() {
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort
 }
 
+# fdb_shard_components <namespace> <cluster> <sharding name>
+# Prints the component name of every shard of the sharding, one per line: the
+# name fdb_pods and fdb_pods_with_role take to select one shard's pods.
+fdb_shard_components() {
+  local namespace="$1" cluster="$2" sharding="$3"
+  kubectl get pods -n "$namespace" \
+    -l "app.kubernetes.io/instance=$cluster,apps.kubeblocks.io/sharding-name=$sharding,workloads.kubeblocks.io/managed-by=InstanceSet" \
+    -o jsonpath='{range .items[*]}{.metadata.labels.apps\.kubeblocks\.io/component-name}{"\n"}{end}' | sort -u
+}
+
 # fdb_any_sharding_pod <namespace> <cluster> <sharding name>
 # Prints one running server pod from the sharding, for use as an entry point to
 # the cluster: never a backup's pod, as fdb_sharding_pods explains.

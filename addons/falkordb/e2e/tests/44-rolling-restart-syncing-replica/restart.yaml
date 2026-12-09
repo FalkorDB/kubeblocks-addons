@@ -1,0 +1,9 @@
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: fdb-shsync-restart
+spec:
+  clusterName: fdb-shsync
+  type: Restart
+  restart:
+    - componentName: shard
