@@ -22,9 +22,10 @@
 # be promoted (replica_caught_up in falkordb-cluster-server-start.sh): the link
 # is up as soon as a partial resync is accepted, before the replica has received
 # the backlog it missed, so the replica also has to reach an offset the primary
-# held after that. It is asked for once per start of the server: after that a
-# replica under write load is always a little behind, and that must not make it
-# flap. A link that goes down later still makes it not Ready.
+# held after that. It is asked for once for as long as the link stays up: after
+# that a replica under write load is always a little behind, and that must not
+# make it flap. Once the probe sees the link down, the replica is not Ready and
+# has to pass the test again when the link is back.
 #
 # A replica whose primary is gone is Ready on purpose. It cannot sync,
 # so holding it not Ready achieves nothing. It also keeps podManagementPolicy
@@ -161,6 +162,10 @@ caught_up_marker() {
   echo "${READINESS_STATE_DIR:-/tmp}/falkordb-replica-caught-up"
 }
 
+forget_caught_up() {
+  rm -f "$(caught_up_marker)" 2>/dev/null || true
+}
+
 # usage: check_replica_caught_up <primary host> <primary port>
 # returns 0 when the replica has reached an offset the primary held when it was
 # sampled, or when the primary is gone; 1 while the replica is behind or the
@@ -222,6 +227,8 @@ check_ready() {
     return 1
   fi
   if [ "$role" = "master" ]; then
+    # what it caught up with as a replica says nothing about the next time
+    forget_caught_up
     echo "FalkorDB is ready"
     return 0
   fi
@@ -236,6 +243,12 @@ check_ready() {
   if is_empty "$primary_host" || is_empty "$primary_port"; then
     echo "replica has no primary configured, reporting ready"
     return 0
+  fi
+
+  if [ "$link_status" != "up" ]; then
+    # the next time the link is up the replica may be receiving a backlog it
+    # missed, so it has to pass the offset test again
+    forget_caught_up
   fi
 
   if [ "$link_status" = "up" ]; then

@@ -69,14 +69,15 @@ redis_cli_exec() {
         limit="$remaining"
       fi
     fi
-    if command -v timeout >/dev/null 2>&1; then
-      # shellcheck disable=SC2086
-      timeout "$limit" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
-    else
-      # shellcheck disable=SC2086
-      redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
-    fi
+    # never without a bound: handover_primary_before_stop does not start
+    # without the timeout command
+    # shellcheck disable=SC2086
+    timeout "$limit" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
   )
+}
+
+timeout_available() {
+  command -v timeout >/dev/null 2>&1
 }
 
 # usage: replication_field <info replication output> <field>
@@ -151,6 +152,14 @@ handover_primary_before_stop() {
   # an absolute deadline: every command below is cut to what is left of it, so
   # several slow or unreachable pods can not add up to more than the timeout
   handover_deadline=$((SECONDS + PRIMARY_HANDOVER_TIMEOUT_SECONDS))
+
+  # Every command of the handover is bounded with it. Without it a pod that
+  # does not answer could hold the hook for the whole termination grace period,
+  # so the pod stops as it did before the handover existed.
+  if ! timeout_available; then
+    echo "the timeout command is not available, stopping without a handover"
+    return 0
+  fi
 
   if [ "$(replication_role localhost "$service_port")" != "master" ]; then
     echo "this pod is not a primary, no handover needed"

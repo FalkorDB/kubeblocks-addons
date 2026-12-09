@@ -251,6 +251,31 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     BeforeEach 'setup_env'
     AfterEach 'cleanup_env'
 
+    # the commands themselves are mocked; a context says so when it is missing
+    timeout_available() {
+      return 0
+    }
+
+    Context "when the timeout command is not available"
+      timeout_available() {
+        return 1
+      }
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n'
+      }
+      commands_sent() {
+        wc -l < "$state_dir/calls" | tr -d ' '
+      }
+
+      It "sends nothing it could not bound and lets the pod stop"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "the timeout command is not available"
+        The result of function commands_sent should equal 0
+      End
+    End
+
     # redis_cli_exec runs in a subshell in the script, so the mocks keep their
     # state in files.
     failover_calls() {

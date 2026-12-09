@@ -361,6 +361,48 @@ Describe "FalkorDB Readiness Script Tests"
       End
     End
 
+    Context "when the link is back up after it was seen down, with a backlog still to receive"
+      redis_cli() {
+        if [ -f "$READINESS_STATE_DIR/link-is-back" ]; then
+          replica_info up abc 400
+        else
+          replica_info down abc 400
+        fi
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+      primary_port_open() {
+        return 0
+      }
+      link_drops_then_returns() {
+        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        check_ready >/dev/null 2>&1
+        touch "$READINESS_STATE_DIR/link-is-back"
+        check_ready
+      }
+
+      It "is not ready on the strength of the earlier catch-up"
+        When call link_drops_then_returns
+        The status should be failure
+        The stderr should include "has not caught up with its primary"
+      End
+    End
+
+    Context "when a primary that caught up as a replica earlier answers"
+      redis_cli() {
+        primary_info
+      }
+
+      It "is ready and forgets the earlier catch-up"
+        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+        Assert marker_missing
+      End
+    End
+
     Context "when the link is up and the primary's offset cannot be read"
       redis_cli() {
         replica_info up abc 1000
@@ -443,11 +485,12 @@ Describe "FalkorDB Readiness Script Tests"
         The stderr should include "replica is not in sync with its primary 10.0.0.9:6379"
       End
 
-      It "is not ready even after it caught up once"
+      It "is not ready even after it caught up once, and has to catch up again"
         touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
         When call check_ready
         The status should be failure
         The stderr should include "replica is not in sync"
+        Assert marker_missing
       End
     End
 
