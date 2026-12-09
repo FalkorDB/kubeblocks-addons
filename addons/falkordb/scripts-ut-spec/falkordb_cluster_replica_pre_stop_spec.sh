@@ -245,6 +245,35 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     End
   End
 
+  Describe "handover_stagger_seconds()"
+    below_max() {
+      # ten draws, each a number of seconds below the three the default allows
+      local i value
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        value=$(handover_stagger_seconds)
+        [[ "$value" =~ ^[0-2]\.[0-9]{3}$ ]] || { echo "$value"; return 1; }
+      done
+    }
+
+    It "is a delay below the longest allowed"
+      PRIMARY_HANDOVER_STAGGER_MAX_MS=3000
+      When call below_max
+      The status should be success
+    End
+
+    It "is no delay when the longest allowed is 0"
+      PRIMARY_HANDOVER_STAGGER_MAX_MS=0
+      When call handover_stagger_seconds
+      The output should equal "0"
+    End
+
+    It "is no delay when the setting is not a number"
+      PRIMARY_HANDOVER_STAGGER_MAX_MS=soon
+      When call handover_stagger_seconds
+      The output should equal "0"
+    End
+  End
+
   Describe "replica_follows()"
     service_port=6379
     redis_cli_exec() {

@@ -40,6 +40,27 @@ PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS=${PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECO
 # a manual failover that has not completed is abandoned by the server after 5s
 PRIMARY_HANDOVER_RETRY_INTERVAL=${PRIMARY_HANDOVER_RETRY_INTERVAL:-6}
 
+# The longest the first failover request is held back, in milliseconds; the
+# delay itself is random. Replicas of two shards that are asked to take over
+# at the same moment start their elections for the same epoch, every primary
+# votes once per epoch, and the one that loses may not hold another election
+# for four node timeouts: far longer than a pod has to stop. A replica asked a
+# little later has seen the new epoch and uses the next one. Shards are asked
+# at the same moment whenever their pods are stopped together, by a rolling
+# update that goes through the shards in parallel or by a node drain.
+PRIMARY_HANDOVER_STAGGER_MAX_MS=${PRIMARY_HANDOVER_STAGGER_MAX_MS:-3000}
+
+# prints a random delay below PRIMARY_HANDOVER_STAGGER_MAX_MS, in seconds
+handover_stagger_seconds() {
+  local max="$PRIMARY_HANDOVER_STAGGER_MAX_MS" ms
+  if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "$max" -le 0 ]; then
+    echo "0"
+    return
+  fi
+  ms=$(( (RANDOM * 32768 + RANDOM) % max ))
+  printf '%d.%03d\n' $((ms / 1000)) $((ms % 1000))
+}
+
 # The second (of handover_clock) by which the handover has to be over. Set by
 # handover_primary_before_stop; empty outside of it.
 handover_deadline=""
@@ -223,7 +244,10 @@ handover_primary_before_stop() {
 
   local attempt=0
   local next_request=0
-  local replica_syncing result local_info candidate primary_id="" follows
+  local replica_syncing result local_info candidate primary_id="" follows stagger
+  stagger=$(handover_stagger_seconds)
+  echo "holding the handover back for ${stagger}s, so that shards stopped together do not ask at once"
+  sleep_when_ut_mode_false "$stagger"
   # the attempts bound the loop where time does not pass (the unit tests)
   while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$(handover_clock)" -lt "$handover_deadline" ]; do
     # sampled before the replicas are asked: one that has reached this offset
@@ -303,5 +327,11 @@ ${__SOURCED__:+false} : || return 0
 # main
 load_common_library
 # the handover must never keep the ACL file from being saved
+# Kubernetes keeps nothing a hook prints unless it fails, and what this one
+# decided is the only record of why a primary stopped without a handover: the
+# output goes to the container's own, when that can be written to.
+if (: >> /proc/1/fd/1) 2>/dev/null; then
+  exec >> /proc/1/fd/1 2>&1
+fi
 handover_primary_before_stop || true
 acl_save_before_stop
