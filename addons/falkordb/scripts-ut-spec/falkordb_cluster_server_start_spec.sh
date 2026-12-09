@@ -1239,6 +1239,25 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
         The stdout should include "FalkorDB server is ready, continue to scale out replica"
         The stderr should include "Failed to get the cluster id of the primary node falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc:6379"
       End
+
+      It "keeps a node that is a replica already running, so it can be promoted by hand"
+        local_node_is_replica() { return 0; }
+        shutdown_redis_server() { echo "shutdown called"; }
+        When run scale_redis_cluster_replica
+        The status should be success
+        The stdout should include "can not be reached, keep falkordb-shard-sxj-1 running as its replica"
+        The stdout should not include "shutdown called"
+      End
+
+      It "still shuts down a rebuilt instance that can not reach the primary"
+        local_node_is_replica() { return 0; }
+        is_rebuild_instance() { return 0; }
+        shutdown_redis_server() { echo "shutdown called"; }
+        When run scale_redis_cluster_replica
+        The status should be failure
+        The stdout should include "shutdown called"
+        The stderr should include "Failed to get the cluster id of the primary node"
+      End
     End
 
     Context "when failed to add current node as replica"
@@ -1564,6 +1583,32 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
           The stdout should include "All primary nodes have been successfully met"
         End
       End
+    End
+  End
+
+  Describe "local_node_is_replica()"
+    It "is a replica when its own view says so"
+      get_cluster_nodes_info() {
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-0 master,fail - 0 0 1 disconnected 0-5460"
+        echo "bbb 10.0.0.3:6379@16379,shard-abc-1 myself,slave aaa 0 0 1 connected"
+      }
+      When call local_node_is_replica
+      The status should be success
+    End
+
+    It "is not a replica as a master"
+      get_cluster_nodes_info() {
+        echo "bbb 10.0.0.3:6379@16379,shard-abc-1 myself,master - 0 0 0 connected"
+        echo "ccc 10.0.0.4:6379@16379,shard-abc-2 slave aaa 0 0 1 connected"
+      }
+      When call local_node_is_replica
+      The status should be failure
+    End
+
+    It "is not a replica when its view can not be read"
+      get_cluster_nodes_info() { return 1; }
+      When call local_node_is_replica
+      The status should be failure
     End
   End
 
@@ -1953,7 +1998,438 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
       rm -f "$module_dir/falkordb.so"
       When call build_redis_server_start_cmd "$module_dir"
       The status should be success
-      The stdout should eq "redis-server /etc/redis/redis.conf"
+      The stdout should eq "redis-server /etc/redis/redis.conf --cluster-replica-no-failover yes"
+    End
+
+    It "starts the server unable to stand for election, ahead of the module args"
+      export FALKORDB_ARGS="THREAD_COUNT 4"
+      When call build_redis_server_start_cmd "$module_dir"
+      The status should be success
+      The stdout should start with "redis-server /etc/redis/redis.conf --cluster-replica-no-failover yes --loadmodule "
+    End
+  End
+
+  Describe "configured_replica_no_failover()"
+    conf_setup() {
+      saved_template_conf="$redis_template_conf"
+      redis_template_conf="./redis-template.conf"
+      rm -f $redis_real_conf $redis_extra_conf $redis_template_conf
+    }
+    conf_cleanup() {
+      rm -f $redis_real_conf $redis_extra_conf $redis_template_conf
+      redis_template_conf="$saved_template_conf"
+    }
+    Before 'conf_setup'
+    After 'conf_cleanup'
+
+    It "reads the template that redis.conf includes"
+      echo "cluster-replica-no-failover yes" > $redis_template_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
+    Describe "with a value redis reads as yes"
+      Parameters
+        'cluster-replica-no-failover "yes"'
+        "cluster-replica-no-failover 'yes'"
+        'cluster-replica-no-failover YES'
+        'Cluster-Replica-No-Failover yes'
+        'cluster-slave-no-failover yes'
+      '"cluster-replica-no-failover" yes'
+      End
+      It "reads a yes written as: $1"
+        printf '%s\r\n' "$1" > $redis_template_conf
+        load_redis_template_conf
+        When call configured_replica_no_failover
+        The stdout should eq "yes"
+      End
+    End
+
+    It "follows an include inside an included file, and a glob"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
+      echo "include ./nested-conf.d/*.conf" > $redis_extra_conf
+      echo "cluster-replica-no-failover no" > $redis_template_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "reads the files a glob matches in alphabetical order, whatever order they are listed in"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover no" > ./nested-conf.d/10-no.conf
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/20-yes.conf
+      echo "include ./nested-conf.d/*.conf" > $redis_extra_conf
+      load_redis_template_conf
+      compgen() { printf '%s\n' ./nested-conf.d/20-yes.conf ./nested-conf.d/10-no.conf; }
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "looks a relative include up in the directory a dir directive before it names"
+      mkdir -p "./nested data/sub"
+      echo "cluster-replica-no-failover yes" > "./nested data/sub/guard.conf"
+      printf 'dir "./nested data"\ndir sub\ninclude ./guard.conf\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf "./nested data"
+    End
+
+    It "does not look a relative include up in a directory named after it"
+      mkdir -p ./nested-data
+      echo "cluster-replica-no-failover yes" > ./nested-data/guard.conf
+      printf 'include ./guard.conf\ndir ./nested-data\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+      rm -rf ./nested-data
+    End
+
+    It "follows an include of a file named like an option of echo"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/-n
+      printf 'dir ./nested-conf.d\ninclude -n\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "lets a line after an include override the included file"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
+      printf 'include "./nested-conf.d/10-guard.conf"\ncluster-replica-no-failover no\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+      rm -rf ./nested-conf.d
+    End
+
+    It "follows a quoted include whose path holds spaces"
+      mkdir -p "./nested conf.d"
+      echo "cluster-replica-no-failover yes" > "./nested conf.d/10 guard.conf"
+      printf '  include   "./nested conf.d/*.conf"  \r\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf "./nested conf.d"
+    End
+
+    It "follows an include whose directive name is quoted"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/10-guard.conf
+      printf '"include" ./nested-conf.d/10-guard.conf\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "reads on past an include that matches no file"
+      printf 'include ./no-such-dir/*.conf\ncluster-replica-no-failover yes\n' > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
+    It "follows includes however deep they go"
+      mkdir -p ./nested-conf.d
+      for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        echo "include ./nested-conf.d/$((i + 1)).conf" > ./nested-conf.d/$i.conf
+      done
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/13.conf
+      echo "include ./nested-conf.d/1.conf" > $redis_template_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "reads a file again when two files include it"
+      mkdir -p ./nested-conf.d
+      echo "cluster-replica-no-failover yes" > ./nested-conf.d/shared.conf
+      printf 'include ./nested-conf.d/shared.conf\ncluster-replica-no-failover no\n' > $redis_template_conf
+      echo "include ./nested-conf.d/shared.conf" > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+      rm -rf ./nested-conf.d
+    End
+
+    It "stops on files that include each other"
+      echo "include $redis_extra_conf" > $redis_template_conf
+      printf 'cluster-replica-no-failover yes\ninclude %s\n' "$redis_template_conf" > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
+    It "lets the extra config override the template"
+      echo "cluster-replica-no-failover yes" > $redis_template_conf
+      echo "cluster-replica-no-failover no" > $redis_extra_conf
+      load_redis_template_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+    End
+
+    It "lets a line appended to redis.conf override the included files"
+      echo "cluster-replica-no-failover no" > $redis_template_conf
+      load_redis_template_conf
+      echo "cluster-replica-no-failover yes" >> $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+
+    It "is no when redis.conf does not set it"
+      echo "cluster-node-timeout 30000" > $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+    End
+
+    It "is no when there is no redis.conf"
+      rm -f $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "no"
+    End
+
+    It "takes the last value in redis.conf"
+      printf 'cluster-replica-no-failover no\ncluster-replica-no-failover yes\n' > $redis_real_conf
+      When call configured_replica_no_failover
+      The stdout should eq "yes"
+    End
+  End
+
+  Describe "local_node_in_sync()"
+    replica_info() {
+      printf 'role:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n' "$1" "$2" "${3:-idA}"
+    }
+    primary_info() { printf 'role:master\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n' "${2:-idA}" "$1"; }
+    After 'rm -f ./primary_asked ./local_reads'
+
+    It "is not in sync while the replica's link to its primary is down"
+      run_local_redis_command() { replica_info down 500; }
+      run_redis_command() { primary_info 100; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is in sync once the replica has reached the offset of its primary"
+      run_local_redis_command() { replica_info up 500; }
+      run_redis_command() { echo "$1:$2" > ./primary_asked; primary_info 500; }
+      When call local_node_in_sync
+      The status should be success
+      The contents of file ./primary_asked should eq "10.0.0.1:6379"
+    End
+
+    It "asks a primary with an IPv6 address at its whole address"
+      run_local_redis_command() {
+        printf 'role:slave\r\nmaster_host:fd00::1:2\r\nmaster_port:6379\r\nmaster_link_status:up\r\nslave_repl_offset:500\r\nmaster_replid:idA\r\n'
+      }
+      run_redis_command() { echo "$1 $2" > ./primary_asked; primary_info 500; }
+      When call local_node_in_sync
+      The status should be success
+      The contents of file ./primary_asked should eq "fd00::1:2 6379"
+    End
+
+    It "is not in sync while the link is up and the replica stays behind its primary"
+      run_local_redis_command() { echo read >> ./local_reads; replica_info up 400; }
+      run_redis_command() { primary_info 500; }
+      When call local_node_in_sync
+      The status should be failure
+      # the first read, then one for each check against the sample
+      The lines of contents of file ./local_reads should eq 4
+    End
+
+    It "is in sync when the replica reaches the sample on a later check"
+      run_local_redis_command() {
+        echo read >> ./local_reads
+        if [ "$(wc -l < ./local_reads)" -ge 3 ]; then replica_info up 500; else replica_info up 400; fi
+      }
+      run_redis_command() { primary_info 500; }
+      When call local_node_in_sync
+      The status should be success
+    End
+
+    It "takes a new sample of the primary on every call"
+      run_local_redis_command() { replica_info up 400; }
+      run_redis_command() { echo asked >> ./primary_asked; primary_info 500; }
+      check_twice() { local_node_in_sync; local_node_in_sync; }
+      When call check_twice
+      The status should be failure
+      The lines of contents of file ./primary_asked should eq 2
+    End
+
+    It "is not in sync on another replication id than its primary, whatever the offset"
+      run_local_redis_command() { replica_info up 900 idOld; }
+      run_redis_command() { primary_info 500 idNew; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync when the link drops while it is checked"
+      run_local_redis_command() {
+        echo read >> ./local_reads
+        if [ "$(wc -l < ./local_reads)" -ge 2 ]; then replica_info down 500; else replica_info up 500; fi
+      }
+      run_redis_command() { primary_info 500; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync when the primary can not be asked for its offset"
+      run_local_redis_command() { replica_info up 500; }
+      run_redis_command() { return 1; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync as a master that serves no slots"
+      run_local_redis_command() { printf 'role:master\r\nconnected_slaves:0\r\n'; }
+      get_cluster_nodes_info() {
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-1 myself,master - 0 0 0 connected"
+      }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync as a master that only has slots being imported"
+      run_local_redis_command() { printf 'role:master\r\nconnected_slaves:0\r\n'; }
+      get_cluster_nodes_info() {
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-1 myself,master - 0 0 0 connected [93-<-bbb] [77->-ccc]"
+      }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync when the replication info can not be read, whatever it printed"
+      run_local_redis_command() { replica_info up 500; return 1; }
+      run_redis_command() { primary_info 100; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is in sync as a master that serves slots"
+      run_local_redis_command() { printf 'role:master\r\nconnected_slaves:1\r\n'; }
+      get_cluster_nodes_info() {
+        echo "bbb 10.0.0.3:6379@16379,shard-abc-1 slave aaa 0 0 1 connected"
+        echo "aaa 10.0.0.2:6379@16379,shard-abc-0 myself,master - 0 0 1 connected 0-5460"
+      }
+      When call local_node_in_sync
+      The status should be success
+    End
+
+    It "is not in sync when the server does not answer"
+      run_local_redis_command() { echo "LOADING Redis is loading the dataset in memory"; return 1; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+
+    It "is not in sync when the cluster view can not be read"
+      run_local_redis_command() { printf 'role:master\r\n'; }
+      get_cluster_nodes_info() { return 1; }
+      When call local_node_in_sync
+      The status should be failure
+    End
+  End
+
+  Describe "allow_failover_if_in_sync()"
+    setup() {
+      CURRENT_POD_NAME="shard-abc-1"
+      echo "cluster-node-timeout 30000" > $redis_real_conf
+      rm -f ./config_set_calls
+    }
+    Before 'setup'
+    After 'rm -f $redis_real_conf ./config_set_calls'
+
+    run_local_redis_command() {
+      echo "$*" >> ./config_set_calls
+      echo "OK"
+    }
+
+    It "uses the value read before the server started, not what redis.conf says by now"
+      desired_replica_no_failover="no"
+      echo "cluster-replica-no-failover yes" > $redis_real_conf
+      local_node_in_sync() { return 0; }
+      When call allow_failover_if_in_sync
+      The status should be success
+      The stdout should include "set cluster-replica-no-failover no"
+      The contents of file ./config_set_calls should eq "config set cluster-replica-no-failover no"
+    End
+
+    It "leaves the guard on while the node is not in sync"
+      local_node_in_sync() { return 1; }
+      When call allow_failover_if_in_sync
+      The status should be failure
+      The path ./config_set_calls should not be exist
+    End
+
+    It "sets the configured value once the node is in sync"
+      local_node_in_sync() { return 0; }
+      When call allow_failover_if_in_sync
+      The status should be success
+      The stdout should include "set cluster-replica-no-failover no"
+      The contents of file ./config_set_calls should eq "config set cluster-replica-no-failover no"
+    End
+
+    It "keeps a configured yes without waiting for the node"
+      echo "cluster-replica-no-failover yes" >> $redis_real_conf
+      local_node_in_sync() { return 1; }
+      When call allow_failover_if_in_sync
+      The status should be success
+      The stdout should include "configured as yes"
+      The path ./config_set_calls should not be exist
+    End
+
+    It "waits again when the value can not be set"
+      local_node_in_sync() { return 0; }
+      run_local_redis_command() { echo "ERR not now"; return 1; }
+      When call allow_failover_if_in_sync
+      The status should be failure
+      The stdout should include "Failed to set cluster-replica-no-failover no: ERR not now"
+    End
+  End
+
+  Describe "allow_failover_once_in_sync()"
+    Before 'CURRENT_POD_NAME="shard-abc-1"; rm -f ./poll_count'
+    After 'rm -f ./poll_count'
+
+    It "polls until the node is in sync"
+      allow_failover_if_in_sync() {
+        echo x >> ./poll_count
+        [ "$(grep -c x ./poll_count)" -ge 3 ]
+      }
+      When call allow_failover_once_in_sync
+      The status should be success
+      The stdout should include "can not be promoted automatically until it is in sync"
+      The contents of file ./poll_count should eq "x
+x
+x"
+    End
+  End
+
+  Describe "join_shard_then_allow_failover()"
+    It "lifts the guard after the node joined its shard"
+      scale_redis_cluster_replica() { echo "joined"; exit 0; }
+      allow_failover_once_in_sync() { echo "lifted"; }
+      When call join_shard_then_allow_failover
+      The status should be success
+      The line 1 of stdout should eq "joined"
+      The line 2 of stdout should eq "lifted"
+    End
+
+    It "still waits for the node to be in sync when the join gave up"
+      # the join stops waiting for a server that is still loading its data, and leaves it running
+      scale_redis_cluster_replica() { echo "FalkorDB server is not ready"; exit 1; }
+      allow_failover_once_in_sync() { echo "lifted"; }
+      When call join_shard_then_allow_failover
+      The status should be success
+      The line 1 of stdout should eq "FalkorDB server is not ready"
+      The line 2 of stdout should include "ended with status 1"
+      The line 3 of stdout should eq "lifted"
     End
   End
 

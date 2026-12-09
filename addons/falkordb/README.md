@@ -1881,6 +1881,25 @@ The pod is never restarted for not answering. The probe's window is fixed: with
 a larger `cluster-node-timeout`, a busy pod shows not ready after about 30 s
 while the cluster still counts it as up, and is ready again once it answers.
 
+A replica is promoted automatically only once it has been in sync with its
+primary since its server started. `cluster-replica-validity-factor` is 0, so a
+replica stands for election however old its data is, and a new or rebuilt pod
+that is still receiving its first full sync would do so too: it would win with
+no data, and the old primary would then sync from it and drop its own. Every
+server therefore starts with `cluster-replica-no-failover yes`, and the start
+script sets it back to the configured value (`no` unless the database sets it)
+when the pod is a primary that serves slots or a replica whose
+`master_link_status` is `up` and whose replication offset has reached the one
+its primary reported after the link came up (the link is up as soon as a
+partial resync is accepted, before the missed writes have arrived). Until then the pod logs that it can not be
+promoted automatically, and `CONFIG GET cluster-replica-no-failover` reports
+`yes`. A replica that restarts while its primary is gone for good is not
+promoted either, as it never reaches its primary: promote it by hand with
+`CLUSTER FAILOVER TAKEOVER`. A switchover is a manual failover and is not held
+back. The guard covers a server's first sync only: once lifted it stays lifted
+until the server restarts, so a replica that was in sync, lost its link and is
+part-way through a later full resync can still be promoted.
+
 `cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
 to 5 s; to change it on a database that still runs with that (check with
 `CONFIG GET cluster-node-timeout`), use a Reconfiguring operation whose

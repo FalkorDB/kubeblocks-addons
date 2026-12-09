@@ -35,6 +35,8 @@ redis_server_process_name="redis-server"
 redis_server_launcher_pid=""
 pending_server_signal=""
 proc_root="/proc"
+# how often the start script checks whether the node may be promoted yet
+failover_guard_poll_second=5
 # how long the start script waits for known peers to come up after a full restart
 rejoin_peer_max_attempts=12
 rejoin_peer_retry_delay_second=5
@@ -443,13 +445,20 @@ rejoin_known_peers_by_fqdn() {
 # run a command against the local server; prints the reply and fails on any error reply
 # (-e makes redis-cli exit non-zero on one; the ERR match covers a redis-cli without -e)
 run_local_redis_command() {
+  run_redis_command 127.0.0.1 "$service_port" "$@"
+}
+
+# usage: run_redis_command <host> <port> <command...>
+run_redis_command() {
+  local host="$1" port="$2"
+  shift 2
   local output
   local status
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h 127.0.0.1 -p "$service_port" "$@")
+    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@")
   else
-    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h 127.0.0.1 -p "$service_port" -a "$REDIS_DEFAULT_PASSWORD" "$@")
+    output=$(redis-cli -e $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$REDIS_DEFAULT_PASSWORD" "$@")
   fi
   status=$?
   set_xtrace_when_ut_mode_false
@@ -496,6 +505,14 @@ local_node_role_is_settled() {
     $1 == id && $3 ~ /master/ && $3 !~ /fail|noaddr|handshake/ && $8 == "connected" &&
       NF > 8 && index($2, shard) > 0 {settled = 1}
     END {exit !settled}'
+}
+
+# returns 0 when the local node is a replica by its own view of the cluster, 1 when it is
+# not or its view can not be read
+local_node_is_replica() {
+  local local_nodes_info
+  local_nodes_info=$(get_cluster_nodes_info "127.0.0.1" "$service_port" 2>/dev/null) || return 1
+  echo "$local_nodes_info" | awk '$3 ~ /myself/ && $3 ~ /slave/ {found = 1} END {exit !found}'
 }
 
 # usage: repair_partially_joined_secondary <primary_node_id>
@@ -681,6 +698,15 @@ scale_redis_cluster_replica() {
   primary_node_cluster_id=$(get_cluster_id_with_retry "$primary_node_endpoint" "$primary_node_port")
   status=$?
   if is_empty "$primary_node_cluster_id" || [ $status -ne 0 ]; then
+    # A node that is a replica already, by its own cluster state, needs nothing from this
+    # join: it finds its primary again by itself when that comes back. Restarting it would
+    # not bring the primary back either, and with automatic failover held back until it is
+    # in sync, a server that keeps restarting could not be promoted by hand
+    # (CLUSTER FAILOVER TAKEOVER) when the primary is gone for good.
+    if ! is_rebuild_instance && local_node_is_replica; then
+      echo "The primary node $primary_node_endpoint_with_port can not be reached, keep $CURRENT_POD_NAME running as its replica"
+      exit 0
+    fi
     echo "Failed to get the cluster id of the primary node $primary_node_endpoint_with_port, sleep 30s for waiting next pod to start" >&2
     sleep 30s
     shutdown_redis_server "$service_port"
@@ -787,6 +813,228 @@ scale_redis_cluster_replica() {
 
     sleep_when_ut_mode_false 3
   done
+}
+
+# usage: config_line_argument <config line> <its directive as written>
+# prints everything after the directive, without the quotes around it: a path may hold spaces
+config_line_argument() {
+  local argument="${1#"${1%%[![:space:]]*}"}"
+  argument="${argument#"$2"}"
+  argument="${argument#"${argument%%[![:space:]]*}"}"
+  argument="${argument%"${argument##*[![:space:]]}"}"
+  case "$argument" in
+    \"*\"|\'*\') argument=${argument:1:${#argument}-2} ;;
+  esac
+  printf '%s\n' "$argument"
+}
+
+# usage: scan_replica_no_failover <config file> [files being read]
+# Reads a redis config file the way the server does, top to bottom and into each file it
+# includes (an include may be a glob) at the point of the include, and leaves the last
+# cluster-replica-no-failover it finds in scanned_replica_no_failover. redis.conf may
+# quote a value and end lines with CRLF; directive names and yes/no are case-insensitive,
+# and cluster-slave-no-failover is the directive's old name. The server changes to a
+# directory as soon as it reads its dir directive, so a relative include after one is
+# looked up there: scanned_dir follows it.
+scan_replica_no_failover() {
+  local file="$1"
+  # the files whose reading led here, each between newlines: a file that includes one of
+  # them would never stop being read (redis itself refuses to start on such a loop), while
+  # any depth of files that do not is read
+  local chain="${2:-$'\n'}"
+  local line key directive value rest included included_pattern new_dir
+  if [ ! -r "$file" ]; then
+    return 0
+  fi
+  case "$chain" in
+    *$'\n'"$file"$'\n'*) return 0 ;;
+  esac
+  chain="$chain$file"$'\n'
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    read -r key value rest <<< "$line" || true
+    case "$value" in
+      \"*\"|\'*\') value=${value:1:${#value}-2} ;;
+    esac
+    # a directive name may be quoted too
+    directive="$key"
+    case "$directive" in
+      \"*\"|\'*\') directive=${directive:1:${#directive}-2} ;;
+    esac
+    case "${directive,,}" in
+      include)
+        included_pattern=$(config_line_argument "$line" "$key")
+        if [[ "$included_pattern" != /* ]] && ! is_empty "$scanned_dir"; then
+          included_pattern="$scanned_dir/$included_pattern"
+        fi
+        # compgen expands a glob as redis does, and prints a plain path when it exists.
+        # redis loads the matches in alphabetical order and the last value wins
+        while IFS= read -r included; do
+          scan_replica_no_failover "$included" "$chain"
+        done < <(compgen -G "$included_pattern" | LC_ALL=C sort)
+        ;;
+      dir)
+        new_dir=$(config_line_argument "$line" "$key")
+        if [[ "$new_dir" != /* ]] && ! is_empty "$scanned_dir"; then
+          new_dir="$scanned_dir/$new_dir"
+        fi
+        scanned_dir="$new_dir"
+        ;;
+      cluster-replica-no-failover|cluster-slave-no-failover)
+        scanned_replica_no_failover="${value,,}"
+        ;;
+    esac
+  done < "$file"
+}
+
+# The value of cluster-replica-no-failover the database is configured with, "no" when it
+# sets none. redis.conf starts with an include of the template and of the extra config when
+# there is one (load_redis_template_conf) and everything else is appended after them.
+configured_replica_no_failover() {
+  scanned_replica_no_failover=""
+  scanned_dir=""
+  scan_replica_no_failover "$redis_real_conf"
+  if equals "$scanned_replica_no_failover" "yes"; then
+    echo "yes"
+  else
+    echo "no"
+  fi
+}
+
+# usage: replication_info_field <info replication output> <field>
+# prints everything after the field's name: an IPv6 master_host holds colons itself
+replication_info_field() {
+  echo "$1" | awk -v field="$2" 'index($0, field ":") == 1 {print substr($0, length(field) + 2); exit}'
+}
+
+# how many times, a second apart, a replica is checked against one sample of its primary
+failover_guard_catch_up_checks=3
+
+# usage: replica_caught_up <info replication output of the local replica>
+# returns 0 when the link to the primary is up and the replica has applied everything the
+# primary held at a moment after that. The link is up as soon as a partial resync is
+# accepted, before the replica has received the backlog it missed, so the link alone does
+# not show that a restarted replica is no longer behind.
+# Every call takes a new sample of the primary, so nothing is carried over a reconnection
+# between two calls. An offset only compares within one replication history, so the
+# replica also has to be on the replication id the sample was taken from.
+replica_caught_up() {
+  local replication_info="$1"
+  local primary_host primary_port primary_info target_offset target_replid check
+  echo "$replication_info" | grep -q '^master_link_status:up$' || return 1
+  primary_host=$(replication_info_field "$replication_info" master_host)
+  primary_port=$(replication_info_field "$replication_info" master_port)
+  primary_info=$(run_redis_command "$primary_host" "$primary_port" info replication) || return 1
+  primary_info=$(echo "$primary_info" | tr -d '\r')
+  target_offset=$(replication_info_field "$primary_info" master_repl_offset)
+  target_replid=$(replication_info_field "$primary_info" master_replid)
+  [[ "$target_offset" =~ ^[0-9]+$ ]] || return 1
+  is_empty "$target_replid" && return 1
+  for ((check = 1; check <= failover_guard_catch_up_checks; check++)); do
+    # the replica has moved on since its info was read
+    replication_info=$(run_local_redis_command info replication) || return 1
+    replication_info=$(echo "$replication_info" | tr -d '\r')
+    echo "$replication_info" | grep -q '^master_link_status:up$' || return 1
+    if replica_reached "$replication_info" "$target_replid" "$target_offset"; then
+      return 0
+    fi
+    if [ "$check" -lt "$failover_guard_catch_up_checks" ]; then
+      sleep_when_ut_mode_false 1
+    fi
+  done
+  return 1
+}
+
+# usage: replica_reached <info replication output of the replica> <replication id> <offset>
+replica_reached() {
+  local local_offset
+  equals "$(replication_info_field "$1" master_replid)" "$2" || return 1
+  local_offset=$(replication_info_field "$1" slave_repl_offset)
+  [[ "$local_offset" =~ ^[0-9]+$ ]] || return 1
+  [ "$local_offset" -ge "$3" ]
+}
+
+# returns 0 when the local node holds data it may be promoted with: it is a primary that
+# serves slots, or a replica that has caught up with its primary (replica_caught_up).
+# Returns 1 for anything else, including a node that can not be read: a replica that is
+# still syncing or receiving the backlog it missed, one that has not reached its primary
+# since it started, and a master that serves no slots (a new or rebuilt pod before it
+# joins its shard).
+local_node_in_sync() {
+  local replication_info
+  local local_nodes_info
+  replication_info=$(run_local_redis_command info replication) || return 1
+  replication_info=$(echo "$replication_info" | tr -d '\r')
+  if echo "$replication_info" | grep -q '^role:slave$'; then
+    replica_caught_up "$replication_info"
+    return $?
+  fi
+  echo "$replication_info" | grep -q '^role:master$' || return 1
+  local_nodes_info=$(get_cluster_nodes_info "127.0.0.1" "$service_port" 2>/dev/null) || return 1
+  # fields 9 and later are the slots a node serves, and the [slot-<-id] markers of slots
+  # it is migrating or importing, which it does not own
+  echo "$local_nodes_info" | awk '
+    $3 ~ /myself/ && $3 ~ /master/ {
+      for (i = 9; i <= NF; i++) if ($i ~ /^[0-9]+(-[0-9]+)?$/) found = 1
+    }
+    END {exit !found}'
+}
+
+# The server is started with cluster-replica-no-failover yes (build_redis_server_start_cmd).
+# With cluster-replica-validity-factor 0 a replica stands for election as soon as its
+# primary is marked failed, however little of the data it holds: a rebuilt pod that was
+# still receiving its first full sync won the election when the primary went quiet for
+# cluster-node-timeout, and the primary then synced from it and dropped its data. So a
+# node may not be promoted until it has been in sync once since it started; from then on
+# it runs with the value the database is configured with, also through a later resync. A manual failover (the
+# switchover action) is not held back by the setting.
+# returns 0 once the configured value is in place, 1 while the node has to wait.
+# The configured value is the one read before the server started
+# (desired_replica_no_failover): a CONFIG REWRITE while the guard is on writes the guard's
+# own yes into redis.conf, which is not what the database is configured with.
+desired_replica_no_failover=""
+allow_failover_if_in_sync() {
+  local configured="$desired_replica_no_failover"
+  local output
+  if is_empty "$configured"; then
+    configured=$(configured_replica_no_failover)
+  fi
+  if equals "$configured" "yes"; then
+    echo "cluster-replica-no-failover is configured as yes, leave it"
+    return 0
+  fi
+  local_node_in_sync || return 1
+  if ! output=$(run_local_redis_command config set cluster-replica-no-failover "$configured"); then
+    # on stdout: allow_failover_once_in_sync drops the poll's stderr
+    echo "Failed to set cluster-replica-no-failover $configured: $output"
+    return 1
+  fi
+  echo "Node $CURRENT_POD_NAME is in sync, set cluster-replica-no-failover $configured"
+  return 0
+}
+
+allow_failover_once_in_sync() {
+  echo "Node $CURRENT_POD_NAME can not be promoted automatically until it is in sync"
+  # the poll runs for as long as a full sync takes, and the helpers it calls switch
+  # tracing back on; keep its trace out of the log
+  while ! allow_failover_if_in_sync; do
+    sleep_when_ut_mode_false "$failover_guard_poll_second"
+  done 2>/dev/null
+}
+
+# Join the shard, then lift the failover guard. scale_redis_cluster_replica exits rather
+# than returns, so it runs as a job of its own. The guard is waited on however the join
+# ended: it gives up on a server that takes longer to load its data than it waits for,
+# and that server still has to be allowed to fail over once it is in sync. When the join
+# shut the server down instead, the container exits and takes this wait with it.
+join_shard_then_allow_failover() {
+  local status=0
+  scale_redis_cluster_replica &
+  wait $! || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "Joining the shard ended with status $status, still waiting for the node to be in sync"
+  fi
+  allow_failover_once_in_sync
 }
 
 scale_out_replica_send_meet() {
@@ -1046,7 +1294,10 @@ parse_redis_cluster_shard_announce_addr() {
 build_redis_server_start_cmd() {
   local module_path="${1:-/var/lib/falkordb/bin}"
   local extra_module_args="${FALKORDB_EXTRA_MODULES_ARGS:-}"
-  local exec_cmd="redis-server /etc/redis/redis.conf"
+  # The server starts unable to stand for election; allow_failover_once_in_sync lifts
+  # that once the node holds data it may be promoted with. An option on the command
+  # line overrides redis.conf, so the guard is in place before the first cluster tick.
+  local exec_cmd="redis-server /etc/redis/redis.conf --cluster-replica-no-failover yes"
   if [ -f "${module_path}/falkordb.so" ]; then
     exec_cmd="$exec_cmd --loadmodule ${module_path}/falkordb.so ${FALKORDB_ARGS} ${extra_module_args}"
   fi
@@ -1172,6 +1423,8 @@ init_environment
 load_redis_cluster_common_utils
 parse_redis_cluster_shard_announce_addr
 build_redis_conf
+# read before the server starts and can rewrite redis.conf
+desired_replica_no_failover=$(configured_replica_no_failover)
 # TODO: move to memberJoin action in the future
-scale_redis_cluster_replica &
+join_shard_then_allow_failover &
 start_redis_server
