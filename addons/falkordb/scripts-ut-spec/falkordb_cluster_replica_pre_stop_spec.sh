@@ -116,4 +116,229 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       End
     End
   End
+
+  Describe "handover_primary_before_stop()"
+    setup_env() {
+      export SERVICE_PORT="6379"
+      export REDIS_DEFAULT_PASSWORD="testpass123"
+      export REDIS_CLI_TLS_CMD=""
+      export CURRENT_POD_NAME="fdb-shard-abc-0"
+      export CURRENT_SHARD_POD_FQDN_LIST="fdb-shard-abc-0.fdb-shard-abc-headless.default.svc,fdb-shard-abc-1.fdb-shard-abc-headless.default.svc"
+      PRIMARY_HANDOVER_TIMEOUT_SECONDS=15
+      state_dir=$(mktemp -d)
+      : > "$state_dir/calls"
+    }
+
+    cleanup_env() {
+      rm -rf "$state_dir"
+      unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD CURRENT_POD_NAME CURRENT_SHARD_POD_FQDN_LIST
+    }
+    BeforeEach 'setup_env'
+    AfterEach 'cleanup_env'
+
+    # redis_cli_exec runs in a subshell in the script, so the mocks keep their
+    # state in files.
+    failover_calls() {
+      # grep -c exits 1 on a count of zero
+      grep -c "cluster failover" "$state_dir/calls" || true
+    }
+
+    owned_slots="0-5460"
+    cluster_nodes_reply() {
+      echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected $owned_slots"
+      echo "bbb 10.0.0.2:6379@16379 slave aaa 0 0 1 connected"
+    }
+
+    Context "when this pod is a replica"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        printf 'role:slave\nmaster_link_status:up\n'
+      }
+
+      It "does nothing"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "not a primary"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when this primary owns no slots"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$3" in
+          info) printf 'role:master\n' ;;
+          cluster) echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected" ;;
+        esac
+      }
+
+      It "does nothing"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "owns no slots"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when the shard has no other pod"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$3" in
+          info) printf 'role:master\n' ;;
+          cluster) cluster_nodes_reply ;;
+        esac
+      }
+
+      It "does nothing"
+        export CURRENT_SHARD_POD_FQDN_LIST="fdb-shard-abc-0.fdb-shard-abc-headless.default.svc"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "no other pod"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when the replica is in sync"
+      # the local node turns into a replica once the failover was requested
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication")
+            if grep -q "cluster failover" "$state_dir/calls"; then
+              printf 'role:slave\nmaster_link_status:up\n'
+            else
+              printf 'role:master\n'
+            fi
+            ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\n' ;;
+          fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
+        esac
+      }
+
+      It "fails over to it and waits until this pod is a replica"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "requested a failover to fdb-shard-abc-1.fdb-shard-abc-headless.default.svc: OK"
+        The output should include "handover done"
+        The result of function failover_calls should equal 1
+      End
+
+      It "never sends the failover to itself"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover done"
+        The contents of file "$state_dir/calls" should not include "fdb-shard-abc-0.fdb-shard-abc-headless.default.svc 6379 cluster failover"
+      End
+    End
+
+    Context "when the replica finishes its sync while the hook waits"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication")
+            if grep -q "cluster failover" "$state_dir/calls"; then
+              printf 'role:slave\nmaster_link_status:up\n'
+            else
+              printf 'role:master\n'
+            fi
+            ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication")
+            # syncing for the first three looks, in sync afterwards
+            if [ "$(grep -c "fdb-shard-abc-1.* info replication" "$state_dir/calls")" -le 3 ]; then
+              printf 'role:slave\nmaster_link_status:down\n'
+            else
+              printf 'role:slave\nmaster_link_status:up\n'
+            fi
+            ;;
+          fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
+        esac
+      }
+
+      It "holds the shutdown back, then fails over"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover done"
+        The result of function failover_calls should equal 1
+      End
+    End
+
+    Context "when the replica never gets in sync"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:down\n' ;;
+        esac
+      }
+
+      It "gives up after the timeout and lets the pod stop"
+        PRIMARY_HANDOVER_TIMEOUT_SECONDS=4
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover did not complete within 4s"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when no replica answers"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          *) return 1 ;;
+        esac
+      }
+
+      It "stops at once instead of waiting for the timeout"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "no replica of this shard can take over"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when the failover request is refused"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\n' ;;
+          fdb-shard-abc-1.*" cluster failover") echo "ERR Master is down or failed, please use CLUSTER FAILOVER FORCE" ;;
+        esac
+      }
+
+      It "retries until the timeout and never fails the hook"
+        PRIMARY_HANDOVER_TIMEOUT_SECONDS=3
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover did not complete within 3s"
+        The result of function failover_calls should equal 3
+      End
+    End
+
+    Context "when a failover was accepted but does not complete"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\n' ;;
+          fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
+        esac
+      }
+
+      It "asks again only after the server has abandoned the first attempt"
+        PRIMARY_HANDOVER_TIMEOUT_SECONDS=8
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover did not complete within 8s"
+        The result of function failover_calls should equal 2
+      End
+    End
+  End
 End

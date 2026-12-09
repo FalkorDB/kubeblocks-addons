@@ -31,6 +31,161 @@ acl_save_before_stop() {
   fi
 }
 
+# seconds this pod may hold its shutdown back while it hands its slots over.
+# The hook runs inside the pod's termination grace period, and the server still
+# needs time to shut down after it, so keep this well below that period.
+PRIMARY_HANDOVER_TIMEOUT_SECONDS=${PRIMARY_HANDOVER_TIMEOUT_SECONDS:-15}
+# seconds to wait for a single command sent to another pod
+PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS=${PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS:-2}
+# a manual failover that has not completed is abandoned by the server after 5s
+PRIMARY_HANDOVER_RETRY_INTERVAL=${PRIMARY_HANDOVER_RETRY_INTERVAL:-6}
+
+# redis_cli_exec <host> <port> <command...>
+# Runs in a subshell with xtrace off and passes the password through the
+# environment, so that it reaches neither the trace nor argv.
+redis_cli_exec() {
+  (
+    { set +x; } 2>/dev/null
+    host="$1"
+    port="$2"
+    shift 2
+    if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
+      export REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD"
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+      # shellcheck disable=SC2086
+      timeout "$PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
+    else
+      # shellcheck disable=SC2086
+      redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
+    fi
+  )
+}
+
+# usage: replication_field <info replication output> <field>
+replication_field() {
+  echo "$1" | tr -d '\r' | awk -v field="$2" 'index($0, field ":") == 1 {print substr($0, length(field) + 2); exit}'
+}
+
+# prints master, slave, or nothing when the node does not answer
+replication_role() {
+  local replication_info
+  replication_info=$(redis_cli_exec "$1" "$2" info replication 2>/dev/null) || true
+  replication_field "$replication_info" "role"
+}
+
+# A primary that owns no slots serves nothing, so there is nothing to hand over.
+# That is the state of a shard being removed, after its slots were moved away.
+primary_owns_slots() {
+  local myself
+  myself=$(redis_cli_exec localhost "$service_port" cluster nodes 2>/dev/null | grep "myself" | head -n 1) || true
+  if is_empty "$myself"; then
+    # cannot tell, assume it does
+    return 0
+  fi
+  # <id> <addr> <flags> <master> <ping> <pong> <epoch> <link-state> [<slot> ...]
+  [ "$(echo "$myself" | awk '{print NF}')" -gt 8 ]
+}
+
+# replica_state <fqdn>
+# prints in_sync, syncing, or other (not a replica, or it does not answer)
+replica_state() {
+  local replication_info role
+  replication_info=$(redis_cli_exec "$1" "$service_port" info replication 2>/dev/null) || true
+  role=$(replication_field "$replication_info" "role")
+  if [ "$role" != "slave" ]; then
+    echo "other"
+  elif [ "$(replication_field "$replication_info" "master_link_status")" = "up" ]; then
+    echo "in_sync"
+  else
+    echo "syncing"
+  fi
+}
+
+# Hand the shard over to an in-sync replica before this primary stops.
+#
+# KubeBlocks calls the switchover action before it deletes a primary, but it
+# ignores a failure of that action, and a node drain or a manual pod delete
+# never calls it at all. This hook is the last point where the primary is still
+# up, so a planned stop becomes a manual failover instead of a crash that the
+# cluster has to detect.
+#
+# It never fails and never blocks for longer than
+# PRIMARY_HANDOVER_TIMEOUT_SECONDS: with no replica that can take over, the
+# pod stops anyway.
+handover_primary_before_stop() {
+  service_port=${SERVICE_PORT:-6379}
+
+  if [ "$(replication_role localhost "$service_port")" != "master" ]; then
+    echo "this pod is not a primary, no handover needed"
+    return 0
+  fi
+  if is_empty "$CURRENT_SHARD_POD_FQDN_LIST"; then
+    echo "no pod list for this shard, skip the handover"
+    return 0
+  fi
+  if ! primary_owns_slots; then
+    echo "this primary owns no slots, no handover needed"
+    return 0
+  fi
+
+  local replica_fqdns=()
+  local pod_fqdn
+  IFS=',' read -ra shard_pod_fqdns <<< "$CURRENT_SHARD_POD_FQDN_LIST"
+  for pod_fqdn in "${shard_pod_fqdns[@]}"; do
+    case "$pod_fqdn" in
+      "$CURRENT_POD_NAME".*|"") ;;
+      *) replica_fqdns+=("$pod_fqdn") ;;
+    esac
+  done
+  if [ ${#replica_fqdns[@]} -eq 0 ]; then
+    echo "this shard has no other pod, no handover possible"
+    return 0
+  fi
+
+  local started=$SECONDS
+  local attempt=0
+  local next_request=0
+  local replica_syncing result
+  while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] &&
+    [ $((SECONDS - started)) -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ]; do
+    if [ "$(replication_role localhost "$service_port")" = "slave" ]; then
+      echo "handover done, this pod is now a replica"
+      return 0
+    fi
+
+    if [ "$attempt" -ge "$next_request" ]; then
+      replica_syncing="false"
+      for pod_fqdn in "${replica_fqdns[@]}"; do
+        case "$(replica_state "$pod_fqdn")" in
+          in_sync)
+            result=$(redis_cli_exec "$pod_fqdn" "$service_port" cluster failover 2>&1) || true
+            echo "requested a failover to $pod_fqdn: $result"
+            if [ "$result" = "OK" ]; then
+              next_request=$((attempt + PRIMARY_HANDOVER_RETRY_INTERVAL))
+              break
+            fi
+            replica_syncing="true"
+            ;;
+          syncing)
+            replica_syncing="true"
+            ;;
+        esac
+      done
+      if [ "$next_request" -le "$attempt" ] && [ "$replica_syncing" = "false" ]; then
+        echo "no replica of this shard can take over, stopping without a handover"
+        return 0
+      fi
+    fi
+
+    sleep_when_ut_mode_false 1
+    attempt=$((attempt + 1))
+  done
+
+  echo "handover did not complete within ${PRIMARY_HANDOVER_TIMEOUT_SECONDS}s, stopping anyway"
+  return 0
+}
+
 # This is magic for shellspec ut framework.
 # Sometime, functions are defined in a single shell script.
 # You will want to test it. but you do not want to run the script.
@@ -40,4 +195,6 @@ ${__SOURCED__:+false} : || return 0
 
 # main
 load_common_library
+# the handover must never keep the ACL file from being saved
+handover_primary_before_stop || true
 acl_save_before_stop

@@ -1,0 +1,372 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
+
+if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
+  echo "falkordb_cluster_readiness_spec.sh skip all cases because dependency bash version 4 or higher is not installed."
+  exit 0
+fi
+
+source ./utils.sh
+
+common_library_file="./common.sh"
+generate_common_library $common_library_file
+
+Describe "FalkorDB Cluster Readiness Script Tests"
+  Include ../falkordb-cluster-scripts/falkordb-cluster-readiness.sh
+  Include $common_library_file
+
+  init() {
+    ut_mode="true"
+  }
+  BeforeAll "init"
+
+  cleanup() {
+    rm -f $common_library_file
+  }
+  AfterAll 'cleanup'
+
+  setup_env() {
+    export SERVICE_PORT="6379"
+    export REDIS_DEFAULT_PASSWORD="testpass"
+    export REDIS_CLI_TLS_CMD=""
+    export READINESS_STATE_DIR
+    READINESS_STATE_DIR=$(mktemp -d)
+    REPLICA_CATCH_UP_CHECKS=3
+  }
+
+  cleanup_env() {
+    rm -rf "$READINESS_STATE_DIR"
+    unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD READINESS_STATE_DIR
+  }
+
+  marker_exists() {
+    [ -f "$READINESS_STATE_DIR/falkordb-replica-caught-up" ]
+  }
+
+  marker_missing() {
+    ! marker_exists
+  }
+
+  primary_info() {
+    printf '# Replication\r\nrole:master\r\nconnected_slaves:1\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n' "${1:-abc}" "${2:-1000}"
+  }
+
+  # usage: replica_info <link status> <replication id> <offset>
+  replica_info() {
+    printf '# Replication\r\nrole:slave\r\nmaster_host:10.0.0.9\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n' "$1" "${3:-0}" "${2:-abc}"
+  }
+
+  Describe "redis_cli()"
+    BeforeEach 'setup_env'
+    AfterEach 'cleanup_env'
+
+    redis-cli() {
+      echo "args=$* auth=${REDISCLI_AUTH:-none}"
+    }
+
+    It "passes the password through the environment, not argv"
+      When call redis_cli localhost 6379 ping
+      The output should equal "args=-h localhost -p 6379 ping auth=testpass"
+    End
+
+    It "sends no credentials without a password"
+      unset REDIS_DEFAULT_PASSWORD
+      When call redis_cli localhost 6379 ping
+      The output should equal "args=-h localhost -p 6379 ping auth=none"
+    End
+
+    It "passes the TLS flags through"
+      export REDIS_CLI_TLS_CMD="--tls --insecure"
+      When call redis_cli localhost 6379 ping
+      The output should include "--tls --insecure -h localhost"
+    End
+  End
+
+  Describe "replication_info_field()"
+    It "reads a field and drops the carriage return"
+      When call replication_info_field "$(replica_info up abc 42)" slave_repl_offset
+      The output should equal "42"
+    End
+
+    It "keeps an IPv6 address whole"
+      When call replication_info_field "master_host:fd00::1:2" master_host
+      The output should equal "fd00::1:2"
+    End
+
+    It "does not match a field that only starts with the name"
+      When call replication_info_field "master_replid2:zzz" master_replid
+      The output should equal ""
+    End
+  End
+
+  Describe "check_ready()"
+    BeforeEach 'setup_env'
+    AfterEach 'cleanup_env'
+
+    Context "when the server is loading its data"
+      redis_cli() {
+        echo "LOADING Redis is loading the dataset in memory"
+      }
+
+      It "is not ready"
+        When call check_ready
+        The status should be failure
+        The stderr should include "falkordb is not answering"
+      End
+    End
+
+    Context "when the server does not answer at all"
+      redis_cli() {
+        echo "Could not connect to Redis at localhost:6379: Connection refused"
+        return 1
+      }
+
+      It "is not ready"
+        When call check_ready
+        The status should be failure
+        The stderr should include "Connection refused"
+      End
+    End
+
+    Context "when the pod is a primary"
+      redis_cli() {
+        primary_info
+      }
+      redis_cli_with_timeout() {
+        echo "a primary must not probe anything else" >&2
+        return 1
+      }
+
+      It "is ready"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+      End
+    End
+
+    Context "when a custom port is configured"
+      redis_cli() {
+        if [ "$2" != "16379" ]; then
+          echo "WRONG PORT"
+          return 0
+        fi
+        primary_info
+      }
+
+      It "uses the configured port"
+        export SERVICE_PORT="16379"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+      End
+    End
+
+    Context "when the replica has caught up with its primary"
+      redis_cli() {
+        replica_info up abc 1000
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+
+      It "is ready and remembers it"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+        Assert marker_exists
+      End
+    End
+
+    Context "when the link is up but the replica is still receiving the backlog"
+      redis_cli() {
+        replica_info up abc 400
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+
+      It "is not ready"
+        When call check_ready
+        The status should be failure
+        The stderr should include "has not caught up with its primary 10.0.0.9:6379"
+        Assert marker_missing
+      End
+    End
+
+    Context "when the replica reaches the sampled offset on a later look"
+      redis_cli() {
+        looks=$(($(cat "$READINESS_STATE_DIR/looks" 2>/dev/null || echo 0) + 1))
+        echo "$looks" > "$READINESS_STATE_DIR/looks"
+        # the first look is the one check_ready takes itself
+        if [ "$looks" -le 2 ]; then
+          replica_info up abc 400
+        else
+          replica_info up abc 1200
+        fi
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+
+      It "is ready"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+        Assert marker_exists
+      End
+    End
+
+    Context "when the replica is on another replication history than the primary"
+      redis_cli() {
+        replica_info up old 5000
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+
+      It "is not ready, the offsets do not compare"
+        When call check_ready
+        The status should be failure
+        The stderr should include "has not caught up"
+      End
+    End
+
+    Context "when the link drops while the replica is being checked"
+      redis_cli() {
+        looks=$(($(cat "$READINESS_STATE_DIR/looks" 2>/dev/null || echo 0) + 1))
+        echo "$looks" > "$READINESS_STATE_DIR/looks"
+        if [ "$looks" -le 1 ]; then
+          replica_info up abc 400
+        else
+          replica_info down abc 400
+        fi
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+
+      It "is not ready"
+        When call check_ready
+        The status should be failure
+        The stderr should include "has not caught up"
+      End
+    End
+
+    Context "when the replica caught up once since the server started"
+      redis_cli() {
+        replica_info up abc 400
+      }
+      redis_cli_with_timeout() {
+        echo "a replica that caught up once must not sample its primary again" >&2
+        return 1
+      }
+
+      It "stays ready while it is a little behind under load"
+        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+      End
+    End
+
+    Context "when the link is up and the primary's offset cannot be read"
+      redis_cli() {
+        replica_info up abc 1000
+      }
+      redis_cli_with_timeout() {
+        echo "NOPERM this user has no permissions to run the 'info' command"
+      }
+
+      It "is not ready, the primary is there"
+        When call check_ready
+        The status should be failure
+        The stderr should include "could not read the offset of the primary"
+      End
+    End
+
+    Context "when the link still shows up but the primary does not answer"
+      redis_cli() {
+        replica_info up abc 1000
+      }
+      redis_cli_with_timeout() {
+        return 124
+      }
+
+      It "is ready, and does not remember it as caught up"
+        When call check_ready
+        The status should be success
+        The output should include "is unreachable, reporting ready"
+        Assert marker_missing
+      End
+    End
+
+    Context "when the replica is syncing from a primary that answers"
+      redis_cli() {
+        replica_info down abc 0
+      }
+      redis_cli_with_timeout() {
+        echo "PONG"
+      }
+
+      It "is not ready"
+        When call check_ready
+        The status should be failure
+        The stderr should include "replica is not in sync with its primary 10.0.0.9:6379"
+      End
+
+      It "is not ready even after it caught up once"
+        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        When call check_ready
+        The status should be failure
+        The stderr should include "replica is not in sync"
+      End
+    End
+
+    Context "when the link is down and the primary is loading"
+      redis_cli() {
+        replica_info down abc 0
+      }
+      redis_cli_with_timeout() {
+        echo "LOADING Redis is loading the dataset in memory"
+        return 1
+      }
+
+      It "is not ready, the primary is there"
+        When call check_ready
+        The status should be failure
+        The stderr should include "replica is not in sync"
+      End
+    End
+
+    Context "when the link is down and the primary is unreachable"
+      redis_cli() {
+        replica_info down abc 0
+      }
+      redis_cli_with_timeout() {
+        echo "Could not connect to Redis at 10.0.0.9:6379: Connection refused"
+        return 1
+      }
+
+      It "is ready, so that the next pod of the shard is created"
+        When call check_ready
+        The status should be success
+        The output should include "primary 10.0.0.9:6379 is unreachable, reporting ready"
+      End
+    End
+
+    Context "when the probe of the primary times out"
+      redis_cli() {
+        replica_info down abc 0
+      }
+      redis_cli_with_timeout() {
+        return 124
+      }
+
+      It "treats the primary as unreachable"
+        When call check_ready
+        The status should be success
+        The output should include "is unreachable, reporting ready"
+      End
+    End
+  End
+End
