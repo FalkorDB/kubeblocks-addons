@@ -261,17 +261,17 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
 
     It "is false for another primary of the cluster"
       When call replica_follows pod-1.svc ccc
-      The status should be failure
+      The status should equal 1
     End
 
-    It "is false when this primary's id is not known"
+    It "cannot tell when this primary's id is not known"
       When call replica_follows pod-1.svc ""
-      The status should be failure
+      The status should equal 2
     End
 
-    It "is false when the pod does not answer"
+    It "cannot tell when the pod does not answer"
       When call replica_follows pod-2.svc aaa
-      The status should be failure
+      The status should equal 2
     End
   End
 
@@ -432,7 +432,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
         case "$1 $3 $4" in
           "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
-          "localhost cluster myid") echo "aaa" ;;
+          "localhost cluster myid") echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
           *"info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n' ;;
         esac
       }
@@ -447,7 +447,51 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
         The output should include "does not name this primary as the node it replicates"
         The output should include "no replica of this shard can take over"
         The result of function failover_calls should equal 0
-        The contents of file "$state_dir/follows" should equal "fdb-shard-abc-1.fdb-shard-abc-headless.default.svc aaa"
+        The contents of file "$state_dir/follows" should equal "fdb-shard-abc-1.fdb-shard-abc-headless.default.svc aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      End
+    End
+
+    Context "when a reply needed to confirm the replica is lost once"
+      # the first CLUSTER MYID and the first CLUSTER NODES of the replica get
+      # no answer; the real replica_follows is used
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication")
+            if grep -q "cluster failover" "$state_dir/calls"; then
+              printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n'
+            else
+              printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n'
+            fi
+            ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          "localhost cluster myid")
+            [ "$(grep -c "localhost 6379 cluster myid" "$state_dir/calls")" -gt 1 ] || return 1
+            echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ;;
+          *"info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n' ;;
+          *"cluster nodes")
+            [ "$(grep -c "svc 6379 cluster nodes" "$state_dir/calls")" -gt 1 ] || return 1
+            echo "bbb 10.0.0.2:6379@16379 myself,slave aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0 0 1 connected"
+            ;;
+          *"cluster failover") echo "OK" ;;
+        esac
+      }
+      replica_follows() {
+        local nodes master
+        if is_empty "$2"; then return 2; fi
+        nodes=$(redis_cli_exec "$1" "$service_port" cluster nodes 2>/dev/null) || true
+        master=$(echo "$nodes" | awk '$3 ~ /myself/ {print $4; exit}')
+        if is_empty "$master"; then return 2; fi
+        [ "$master" = "$2" ]
+      }
+
+      It "asks again and still hands over"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "could not confirm"
+        The output should include "handover done"
+        The result of function failover_calls should equal 1
       End
     End
 

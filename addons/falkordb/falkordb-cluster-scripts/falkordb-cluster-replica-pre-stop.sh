@@ -149,20 +149,24 @@ replica_state() {
 }
 
 # replica_follows <fqdn> <node id of this primary>
-# Whether the pod itself names this primary as the node it replicates. The
-# replication id and offset say a pod holds this primary's data, not that it is
-# this primary's replica now, and a CLUSTER FAILOVER sent to a replica of
-# another primary takes over that one. Not confirmed counts as no.
+# Whether the pod itself names this primary as the node it replicates: returns
+# 0 when it does, 1 when it names another node, and 2 when that could not be
+# told (this primary's id is not known, or the pod did not answer), which is
+# worth asking again. The replication id and offset say a pod holds this
+# primary's data, not that it is this primary's replica now, and a CLUSTER
+# FAILOVER sent to a replica of another primary takes over that one.
 replica_follows() {
-  local nodes
+  local nodes master
   if is_empty "$2"; then
-    return 1
+    return 2
   fi
   nodes=$(redis_cli_exec "$1" "$service_port" cluster nodes 2>/dev/null) || true
   # <id> <addr> <flags> <master> ...
-  echo "$nodes" | tr -d '\r' | awk -v id="$2" '
-    $3 ~ /myself/ {found = ($4 == id)}
-    END {exit !found}'
+  master=$(echo "$nodes" | tr -d '\r' | awk '$3 ~ /myself/ {print $4; exit}')
+  if is_empty "$master"; then
+    return 2
+  fi
+  [ "$master" = "$2" ]
 }
 
 # Hand the shard over to an in-sync replica before this primary stops.
@@ -219,8 +223,7 @@ handover_primary_before_stop() {
 
   local attempt=0
   local next_request=0
-  local replica_syncing result local_info candidate primary_id
-  primary_id=$(redis_cli_exec localhost "$service_port" cluster myid 2>/dev/null | tr -d '\r') || true
+  local replica_syncing result local_info candidate primary_id="" follows
   # the attempts bound the loop where time does not pass (the unit tests)
   while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$(handover_clock)" -lt "$handover_deadline" ]; do
     # sampled before the replicas are asked: one that has reached this offset
@@ -233,6 +236,12 @@ handover_primary_before_stop() {
 
     if [ "$attempt" -ge "$next_request" ]; then
       replica_syncing="false"
+      # asked again for as long as it did not answer: one lost reply must not
+      # cost the handover
+      if ! [[ "$primary_id" =~ ^[0-9a-f]{40}$ ]]; then
+        primary_id=$(redis_cli_exec localhost "$service_port" cluster myid 2>/dev/null | tr -d '\r') || true
+        [[ "$primary_id" =~ ^[0-9a-f]{40}$ ]] || primary_id=""
+      fi
       for pod_fqdn in "${replica_fqdns[@]}"; do
         if [ "$(handover_clock)" -ge "$handover_deadline" ]; then
           # out of time part way through the pods: not the same as none answering
@@ -240,9 +249,16 @@ handover_primary_before_stop() {
           break
         fi
         candidate=$(replica_state "$pod_fqdn" "$(replication_field "$local_info" "master_replid")" "$(replication_field "$local_info" "master_repl_offset")")
-        if [ "$candidate" = "in_sync" ] && ! replica_follows "$pod_fqdn" "$primary_id"; then
-          echo "$pod_fqdn does not name this primary as the node it replicates, not asking it"
-          candidate="other"
+        if [ "$candidate" = "in_sync" ]; then
+          follows=0
+          replica_follows "$pod_fqdn" "$primary_id" || follows=$?
+          if [ "$follows" -eq 1 ]; then
+            echo "$pod_fqdn does not name this primary as the node it replicates, not asking it"
+            candidate="other"
+          elif [ "$follows" -ne 0 ]; then
+            echo "could not confirm that $pod_fqdn replicates this primary, asking again"
+            candidate="syncing"
+          fi
         fi
         case "$candidate" in
           in_sync)
