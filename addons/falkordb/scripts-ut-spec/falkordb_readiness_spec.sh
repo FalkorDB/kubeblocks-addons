@@ -36,7 +36,7 @@ Describe "FalkorDB Readiness Script Tests"
 
   cleanup_env() {
     rm -rf "$READINESS_STATE_DIR"
-    unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD READINESS_STATE_DIR REPLICATION_MODE
+    unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_DEFAULT_USER REDIS_CLI_TLS_CMD READINESS_STATE_DIR REPLICATION_MODE
   }
 
   marker_exists() {
@@ -48,12 +48,12 @@ Describe "FalkorDB Readiness Script Tests"
   }
 
   primary_info() {
-    printf '# Replication\r\nrole:master\r\nconnected_slaves:1\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n# Persistence\r\nloading:%s\r\n' "${1:-abc}" "${2:-1000}" "${3:-0}"
+    printf '# Server\r\nrun_id:run1\r\n# Replication\r\nrole:master\r\nconnected_slaves:1\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n# Persistence\r\nloading:%s\r\n' "${1:-abc}" "${2:-1000}" "${3:-0}"
   }
 
   # usage: replica_info <link status> <replication id> <offset> <loading>
   replica_info() {
-    printf '# Replication\r\nrole:slave\r\nmaster_host:10.0.0.9\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n# Persistence\r\nloading:%s\r\n' "$1" "${3:-0}" "${2:-abc}" "${4:-0}"
+    printf '# Server\r\nrun_id:run1\r\n# Replication\r\nrole:slave\r\nmaster_host:10.0.0.9\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n# Persistence\r\nloading:%s\r\n' "$1" "${3:-0}" "${2:-abc}" "${4:-0}"
   }
 
   Describe "redis_cli()"
@@ -70,6 +70,19 @@ Describe "FalkorDB Readiness Script Tests"
     End
 
     It "sends no credentials without a password"
+      unset REDIS_DEFAULT_PASSWORD
+      When call redis_cli localhost 6379 ping
+      The output should equal "args=-h localhost -p 6379 ping auth=none"
+    End
+
+    It "names the account the component is configured with"
+      export REDIS_DEFAULT_USER="admin"
+      When call redis_cli localhost 6379 ping
+      The output should equal "args=--user admin -h localhost -p 6379 ping auth=testpass"
+    End
+
+    It "names no account without a password"
+      export REDIS_DEFAULT_USER="admin"
       unset REDIS_DEFAULT_PASSWORD
       When call redis_cli localhost 6379 ping
       The output should equal "args=-h localhost -p 6379 ping auth=none"
@@ -172,7 +185,7 @@ Describe "FalkorDB Readiness Script Tests"
       }
 
       It "is not ready, even with its link up and after it caught up once"
-        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        echo run1 > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
         When call check_ready
         The status should be failure
         The stderr should include "falkordb is loading its data"
@@ -191,16 +204,16 @@ Describe "FalkorDB Readiness Script Tests"
       End
     End
 
-    Context "when the server asks for the persistence section too"
+    Context "when the role, the loading state and the run id are asked for"
       redis_cli() {
-        if [ "$*" != "localhost 6379 info replication persistence" ]; then
+        if [ "$*" != "localhost 6379 info server replication persistence" ]; then
           echo "ERR unexpected command: $*"
           return 0
         fi
         primary_info
       }
 
-      It "reads both sections in one command"
+      It "reads all three sections in one command"
         When call check_ready
         The status should be success
         The output should include "FalkorDB is ready"
@@ -354,7 +367,7 @@ Describe "FalkorDB Readiness Script Tests"
       }
 
       It "stays ready while it is a little behind under load"
-        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        echo run1 > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
         When call check_ready
         The status should be success
         The output should include "FalkorDB is ready"
@@ -376,7 +389,7 @@ Describe "FalkorDB Readiness Script Tests"
         return 0
       }
       link_drops_then_returns() {
-        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        echo run1 > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
         check_ready >/dev/null 2>&1
         touch "$READINESS_STATE_DIR/link-is-back"
         check_ready
@@ -395,11 +408,46 @@ Describe "FalkorDB Readiness Script Tests"
       }
 
       It "is ready and forgets the earlier catch-up"
-        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        echo run1 > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
         When call check_ready
         The status should be success
         The output should include "FalkorDB is ready"
         Assert marker_missing
+      End
+    End
+
+    Context "when the marker was left by an earlier run of the server"
+      redis_cli() {
+        replica_info up abc 400
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+
+      It "has to catch up again"
+        echo "an-earlier-run" > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        When call check_ready
+        The status should be failure
+        The stderr should include "has not caught up with its primary"
+      End
+    End
+
+    Context "when the replica caught up"
+      redis_cli() {
+        replica_info up abc 1000
+      }
+      redis_cli_with_timeout() {
+        primary_info abc 1000
+      }
+      marker_content() {
+        cat "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+      }
+
+      It "remembers it under the run id of the server"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
+        The result of function marker_content should equal "run1"
       End
     End
 
@@ -486,7 +534,7 @@ Describe "FalkorDB Readiness Script Tests"
       End
 
       It "is not ready even after it caught up once, and has to catch up again"
-        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        echo run1 > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
         When call check_ready
         The status should be failure
         The stderr should include "replica is not in sync"

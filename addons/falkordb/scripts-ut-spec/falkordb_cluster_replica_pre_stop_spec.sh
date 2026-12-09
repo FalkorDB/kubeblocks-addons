@@ -195,11 +195,17 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     }
 
     cleanup_env() {
-      unset REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD
+      unset REDIS_DEFAULT_PASSWORD REDIS_DEFAULT_USER REDIS_CLI_TLS_CMD
       handover_deadline=""
     }
     BeforeEach 'setup_env'
     AfterEach 'cleanup_env'
+
+    # the tests set the time: nothing here depends on when a second ticks
+    clock_now=100
+    handover_clock() {
+      echo "$clock_now"
+    }
 
     # stands in for the timeout command: prints the limit it was given
     timeout() {
@@ -213,19 +219,26 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     End
 
     It "gives a command its own timeout while the handover has more time than that left"
-      handover_deadline=$((SECONDS + 10))
+      handover_deadline=110
       When call redis_cli_exec pod-1.svc 6379 ping
       The output should start with "limit=2 "
     End
 
     It "cuts a command to what is left of the handover"
-      handover_deadline=$((SECONDS + 1))
+      handover_deadline=101
       When call redis_cli_exec pod-1.svc 6379 ping
       The output should start with "limit=1 "
     End
 
+    It "names the account the component is configured with"
+      export REDIS_DEFAULT_USER="admin"
+      handover_deadline=""
+      When call redis_cli_exec pod-1.svc 6379 ping
+      The output should equal "limit=2 auth=testpass123 cmd=redis-cli --user admin -h pod-1.svc -p 6379 ping"
+    End
+
     It "does not send a command once the handover has run out of time"
-      handover_deadline=$((SECONDS))
+      handover_deadline=100
       When call redis_cli_exec pod-1.svc 6379 ping
       The status should be failure
       The output should equal ""
@@ -514,7 +527,15 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
 
     Context "when the time runs out before every pod was asked"
       # three other pods; looking at the first of them takes the whole second
-      # the handover has (replica_state runs in a subshell, so real time passes)
+      # the handover has. replica_state runs in a subshell, so the clock the
+      # test sets is kept in a file.
+      handover_clock() {
+        cat "$state_dir/clock"
+      }
+      start_clock() {
+        echo 100 > "$state_dir/clock"
+      }
+      BeforeEach 'start_clock'
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$1 $3 $4" in
@@ -524,7 +545,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       }
       replica_state() {
         echo "$1" >> "$state_dir/asked"
-        sleep 1.1
+        echo 101 > "$state_dir/clock"
         echo "other"
       }
       asked_pods() {

@@ -22,7 +22,8 @@
 # be promoted (replica_caught_up in falkordb-cluster-server-start.sh): the link
 # is up as soon as a partial resync is accepted, before the replica has received
 # the backlog it missed, so the replica also has to reach an offset the primary
-# held after that. It is asked for once for as long as the link stays up: after
+# held after that. It is asked for once per run of the server, for as long as
+# the link stays up: after
 # that a replica under write load is always a little behind, and that must not
 # make it flap. Once the probe sees the link down, the replica is not Ready and
 # has to pass the test again when the link is back.
@@ -77,13 +78,19 @@ load_common_library() {
 
 # redis_cli <host> <port> <command...>
 # The password goes through the environment so that it never shows up in argv.
+# The account is named when the component names one (REDIS_DEFAULT_USER), as
+# the cluster's other redis-cli wrappers do.
 redis_cli() {
   local host="$1"
   local port="$2"
   shift 2
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    local user_args=()
+    if ! is_empty "$REDIS_DEFAULT_USER"; then
+      user_args=(--user "$REDIS_DEFAULT_USER")
+    fi
     # shellcheck disable=SC2086
-    REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
+    REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" redis-cli $REDIS_CLI_TLS_CMD "${user_args[@]}" -h "$host" -p "$port" "$@"
   else
     # shellcheck disable=SC2086
     redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
@@ -102,11 +109,15 @@ redis_cli_with_timeout() {
   local port="$2"
   shift 2
   (
+    user_args=()
     if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
       export REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD"
+      if ! is_empty "$REDIS_DEFAULT_USER"; then
+        user_args=(--user "$REDIS_DEFAULT_USER")
+      fi
     fi
     # shellcheck disable=SC2086
-    timeout "$seconds" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
+    timeout "$seconds" redis-cli $REDIS_CLI_TLS_CMD "${user_args[@]}" -h "$host" -p "$port" "$@"
   )
 }
 
@@ -166,6 +177,20 @@ forget_caught_up() {
   rm -f "$(caught_up_marker)" 2>/dev/null || true
 }
 
+# The marker holds the run id of the server that caught up, so it says nothing
+# about a server started later, whether or not the file outlived the old one.
+server_run_id=""
+caught_up_before() {
+  ! is_empty "$server_run_id" && [ "$(cat "$(caught_up_marker)" 2>/dev/null)" = "$server_run_id" ]
+}
+
+remember_caught_up() {
+  # best effort: without the marker the check simply runs again next time
+  if ! is_empty "$server_run_id"; then
+    echo "$server_run_id" > "$(caught_up_marker)" 2>/dev/null || true
+  fi
+}
+
 # usage: check_replica_caught_up <primary host> <primary port>
 # returns 0 when the replica has reached an offset the primary held when it was
 # sampled, or when the primary is gone; 1 while the replica is behind or the
@@ -194,8 +219,7 @@ check_replica_caught_up() {
       break
     fi
     if replica_reached "$replication_info" "$target_replid" "$target_offset"; then
-      # best effort: without the marker the check simply runs again next time
-      touch "$(caught_up_marker)" 2>/dev/null || true
+      remember_caught_up
       return 0
     fi
     if [ "$check" -lt "$REPLICA_CATCH_UP_CHECKS" ]; then
@@ -214,9 +238,11 @@ check_ready() {
   # one command in the common case: a server that is building a large index can
   # take seconds to answer each one. INFO is answered while the server loads its
   # data, when PING and every other command get LOADING, so the persistence
-  # section is read with it and loading has to be over.
-  replication_info=$(redis_cli localhost "$service_port" info replication persistence 2>&1)
+  # section is read with it and loading has to be over. The server section
+  # gives the run id the caught-up marker is tied to.
+  replication_info=$(redis_cli localhost "$service_port" info server replication persistence 2>&1)
   role=$(replication_info_field "$replication_info" role)
+  server_run_id=$(replication_info_field "$replication_info" run_id)
 
   if [ "$role" != "master" ] && [ "$role" != "slave" ]; then
     echo "falkordb is not answering, response: $replication_info" >&2
@@ -252,7 +278,7 @@ check_ready() {
   fi
 
   if [ "$link_status" = "up" ]; then
-    if [ ! -f "$(caught_up_marker)" ]; then
+    if ! caught_up_before; then
       check_replica_caught_up "$primary_host" "$primary_port" || return 1
     fi
     echo "FalkorDB is ready"

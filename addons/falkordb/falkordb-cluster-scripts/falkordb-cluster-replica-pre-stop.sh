@@ -40,9 +40,15 @@ PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS=${PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECO
 # a manual failover that has not completed is abandoned by the server after 5s
 PRIMARY_HANDOVER_RETRY_INTERVAL=${PRIMARY_HANDOVER_RETRY_INTERVAL:-6}
 
-# The second (of the shell's SECONDS) by which the handover has to be over. Set
-# by handover_primary_before_stop; empty outside of it.
+# The second (of handover_clock) by which the handover has to be over. Set by
+# handover_primary_before_stop; empty outside of it.
 handover_deadline=""
+
+# The clock the deadline is measured on, in whole seconds. A function of its
+# own so that the unit tests can set the time instead of waiting for it.
+handover_clock() {
+  echo "$SECONDS"
+}
 
 # redis_cli_exec <host> <port> <command...>
 # Runs in a subshell with xtrace off and passes the password through the
@@ -55,13 +61,19 @@ redis_cli_exec() {
     host="$1"
     port="$2"
     shift 2
+    user_args=()
     if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
       export REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD"
+      # the account is named when the component names one, as the cluster's
+      # other redis-cli wrappers do
+      if ! is_empty "$REDIS_DEFAULT_USER"; then
+        user_args=(--user "$REDIS_DEFAULT_USER")
+      fi
     fi
     limit="$PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS"
     if ! is_empty "$handover_deadline"; then
       # no command may outlast the handover it belongs to
-      remaining=$((handover_deadline - SECONDS))
+      remaining=$((handover_deadline - $(handover_clock)))
       if [ "$remaining" -le 0 ]; then
         exit 1
       fi
@@ -72,7 +84,7 @@ redis_cli_exec() {
     # never without a bound: handover_primary_before_stop does not start
     # without the timeout command
     # shellcheck disable=SC2086
-    timeout "$limit" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
+    timeout "$limit" redis-cli $REDIS_CLI_TLS_CMD "${user_args[@]}" -h "$host" -p "$port" "$@"
   )
 }
 
@@ -151,7 +163,7 @@ handover_primary_before_stop() {
   service_port=${SERVICE_PORT:-6379}
   # an absolute deadline: every command below is cut to what is left of it, so
   # several slow or unreachable pods can not add up to more than the timeout
-  handover_deadline=$((SECONDS + PRIMARY_HANDOVER_TIMEOUT_SECONDS))
+  handover_deadline=$(($(handover_clock) + PRIMARY_HANDOVER_TIMEOUT_SECONDS))
 
   # Every command of the handover is bounded with it. Without it a pod that
   # does not answer could hold the hook for the whole termination grace period,
@@ -192,7 +204,7 @@ handover_primary_before_stop() {
   local next_request=0
   local replica_syncing result local_info
   # the attempts bound the loop where time does not pass (the unit tests)
-  while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$SECONDS" -lt "$handover_deadline" ]; do
+  while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$(handover_clock)" -lt "$handover_deadline" ]; do
     # sampled before the replicas are asked: one that has reached this offset
     # since then has caught up
     local_info=$(redis_cli_exec localhost "$service_port" info replication 2>/dev/null) || true
@@ -204,7 +216,7 @@ handover_primary_before_stop() {
     if [ "$attempt" -ge "$next_request" ]; then
       replica_syncing="false"
       for pod_fqdn in "${replica_fqdns[@]}"; do
-        if [ "$SECONDS" -ge "$handover_deadline" ]; then
+        if [ "$(handover_clock)" -ge "$handover_deadline" ]; then
           # out of time part way through the pods: not the same as none answering
           replica_syncing="true"
           break
@@ -232,7 +244,7 @@ handover_primary_before_stop() {
 
     attempt=$((attempt + 1))
     # never sleep past the deadline
-    if [ $((SECONDS + 1)) -gt "$handover_deadline" ]; then
+    if [ $(($(handover_clock) + 1)) -gt "$handover_deadline" ]; then
       break
     fi
     sleep_when_ut_mode_false 1
