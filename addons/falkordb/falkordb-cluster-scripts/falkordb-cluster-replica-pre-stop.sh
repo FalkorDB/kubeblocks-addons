@@ -40,9 +40,15 @@ PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS=${PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECO
 # a manual failover that has not completed is abandoned by the server after 5s
 PRIMARY_HANDOVER_RETRY_INTERVAL=${PRIMARY_HANDOVER_RETRY_INTERVAL:-6}
 
+# The second (of the shell's SECONDS) by which the handover has to be over. Set
+# by handover_primary_before_stop; empty outside of it.
+handover_deadline=""
+
 # redis_cli_exec <host> <port> <command...>
 # Runs in a subshell with xtrace off and passes the password through the
-# environment, so that it reaches neither the trace nor argv.
+# environment, so that it reaches neither the trace nor argv. A command is given
+# PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS, or what is left of the handover when
+# that is less, and is not sent at all once the handover has run out of time.
 redis_cli_exec() {
   (
     { set +x; } 2>/dev/null
@@ -52,9 +58,20 @@ redis_cli_exec() {
     if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
       export REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD"
     fi
+    limit="$PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS"
+    if ! is_empty "$handover_deadline"; then
+      # no command may outlast the handover it belongs to
+      remaining=$((handover_deadline - SECONDS))
+      if [ "$remaining" -le 0 ]; then
+        exit 1
+      fi
+      if [ "$remaining" -lt "$limit" ]; then
+        limit="$remaining"
+      fi
+    fi
     if command -v timeout >/dev/null 2>&1; then
       # shellcheck disable=SC2086
-      timeout "$PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
+      timeout "$limit" redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
     else
       # shellcheck disable=SC2086
       redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "$@"
@@ -84,7 +101,12 @@ primary_owns_slots() {
     return 0
   fi
   # <id> <addr> <flags> <master> <ping> <pong> <epoch> <link-state> [<slot> ...]
-  [ "$(echo "$myself" | awk '{print NF}')" -gt 8 ]
+  # Fields 9 and later are the slots the node serves, and the [slot->-id] and
+  # [slot-<-id] markers of slots it is migrating or importing, which say nothing
+  # about what it owns: a shard being removed can show only those.
+  echo "$myself" | awk '
+    {for (i = 9; i <= NF; i++) if ($i ~ /^[0-9]+(-[0-9]+)?$/) found = 1}
+    END {exit !found}'
 }
 
 # replica_state <fqdn>
@@ -115,6 +137,9 @@ replica_state() {
 # pod stops anyway.
 handover_primary_before_stop() {
   service_port=${SERVICE_PORT:-6379}
+  # an absolute deadline: every command below is cut to what is left of it, so
+  # several slow or unreachable pods can not add up to more than the timeout
+  handover_deadline=$((SECONDS + PRIMARY_HANDOVER_TIMEOUT_SECONDS))
 
   if [ "$(replication_role localhost "$service_port")" != "master" ]; then
     echo "this pod is not a primary, no handover needed"
@@ -143,12 +168,11 @@ handover_primary_before_stop() {
     return 0
   fi
 
-  local started=$SECONDS
   local attempt=0
   local next_request=0
   local replica_syncing result
-  while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] &&
-    [ $((SECONDS - started)) -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ]; do
+  # the attempts bound the loop where time does not pass (the unit tests)
+  while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$SECONDS" -lt "$handover_deadline" ]; do
     if [ "$(replication_role localhost "$service_port")" = "slave" ]; then
       echo "handover done, this pod is now a replica"
       return 0
@@ -157,6 +181,11 @@ handover_primary_before_stop() {
     if [ "$attempt" -ge "$next_request" ]; then
       replica_syncing="false"
       for pod_fqdn in "${replica_fqdns[@]}"; do
+        if [ "$SECONDS" -ge "$handover_deadline" ]; then
+          # out of time part way through the pods: not the same as none answering
+          replica_syncing="true"
+          break
+        fi
         case "$(replica_state "$pod_fqdn")" in
           in_sync)
             result=$(redis_cli_exec "$pod_fqdn" "$service_port" cluster failover 2>&1) || true

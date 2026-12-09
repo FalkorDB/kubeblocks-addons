@@ -117,6 +117,121 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     End
   End
 
+  Describe "primary_owns_slots()"
+    service_port=6379
+
+    Context "when the node serves slot ranges"
+      redis_cli_exec() {
+        echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460 7000"
+      }
+
+      It "owns slots"
+        When call primary_owns_slots
+        The status should be success
+      End
+    End
+
+    Context "when the node serves a single slot"
+      redis_cli_exec() {
+        echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 42"
+      }
+
+      It "owns slots"
+        When call primary_owns_slots
+        The status should be success
+      End
+    End
+
+    Context "when the node serves nothing"
+      redis_cli_exec() {
+        echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected"
+      }
+
+      It "owns no slots"
+        When call primary_owns_slots
+        The status should be failure
+      End
+    End
+
+    Context "when the node only shows migration markers"
+      redis_cli_exec() {
+        echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected [93->-bbb] [77-<-ccc]"
+      }
+
+      It "owns no slots"
+        When call primary_owns_slots
+        The status should be failure
+      End
+    End
+
+    Context "when the node serves slots and is migrating one"
+      redis_cli_exec() {
+        echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460 [93->-bbb]"
+      }
+
+      It "owns slots"
+        When call primary_owns_slots
+        The status should be success
+      End
+    End
+
+    Context "when its own entry cannot be read"
+      redis_cli_exec() {
+        return 1
+      }
+
+      It "is assumed to own slots"
+        When call primary_owns_slots
+        The status should be success
+      End
+    End
+  End
+
+  Describe "redis_cli_exec()"
+    setup_env() {
+      export REDIS_DEFAULT_PASSWORD="testpass123"
+      export REDIS_CLI_TLS_CMD=""
+      PRIMARY_HANDOVER_COMMAND_TIMEOUT_SECONDS=2
+    }
+
+    cleanup_env() {
+      unset REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD
+      handover_deadline=""
+    }
+    BeforeEach 'setup_env'
+    AfterEach 'cleanup_env'
+
+    # stands in for the timeout command: prints the limit it was given
+    timeout() {
+      echo "limit=$1 auth=${REDISCLI_AUTH:-none} cmd=${*:2}"
+    }
+
+    It "gives a command its own timeout outside a handover"
+      handover_deadline=""
+      When call redis_cli_exec pod-1.svc 6379 info replication
+      The output should equal "limit=2 auth=testpass123 cmd=redis-cli -h pod-1.svc -p 6379 info replication"
+    End
+
+    It "gives a command its own timeout while the handover has more time than that left"
+      handover_deadline=$((SECONDS + 10))
+      When call redis_cli_exec pod-1.svc 6379 ping
+      The output should start with "limit=2 "
+    End
+
+    It "cuts a command to what is left of the handover"
+      handover_deadline=$((SECONDS + 1))
+      When call redis_cli_exec pod-1.svc 6379 ping
+      The output should start with "limit=1 "
+    End
+
+    It "does not send a command once the handover has run out of time"
+      handover_deadline=$((SECONDS))
+      When call redis_cli_exec pod-1.svc 6379 ping
+      The status should be failure
+      The output should equal ""
+    End
+  End
+
   Describe "handover_primary_before_stop()"
     setup_env() {
       export SERVICE_PORT="6379"
@@ -298,6 +413,36 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
         The status should be success
         The output should include "no replica of this shard can take over"
         The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when the time runs out before every pod was asked"
+      # three other pods; looking at the first of them takes the whole second
+      # the handover has (replica_state runs in a subshell, so real time passes)
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+        esac
+      }
+      replica_state() {
+        echo "$1" >> "$state_dir/asked"
+        sleep 1.1
+        echo "other"
+      }
+      asked_pods() {
+        wc -l < "$state_dir/asked" | tr -d ' '
+      }
+
+      It "stops asking and reports a timeout, not that no replica answered"
+        export CURRENT_SHARD_POD_FQDN_LIST="fdb-shard-abc-0.svc,fdb-shard-abc-1.svc,fdb-shard-abc-2.svc,fdb-shard-abc-3.svc"
+        PRIMARY_HANDOVER_TIMEOUT_SECONDS=1
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover did not complete within"
+        The output should not include "no replica of this shard can take over"
+        The result of function asked_pods should equal 1
       End
     End
 
