@@ -579,7 +579,7 @@ spec:
             command:
               - /bin/bash
               - -c
-              - /scripts/falkordb-cluster-readiness.sh
+              - /scripts/falkordb-readiness.sh
         lifecycle:
           preStop:
             exec:

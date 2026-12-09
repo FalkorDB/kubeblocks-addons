@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034
 
 if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
-  echo "falkordb_cluster_readiness_spec.sh skip all cases because dependency bash version 4 or higher is not installed."
+  echo "falkordb_readiness_spec.sh skip all cases because dependency bash version 4 or higher is not installed."
   exit 0
 fi
 
@@ -11,8 +11,8 @@ source ./utils.sh
 common_library_file="./common.sh"
 generate_common_library $common_library_file
 
-Describe "FalkorDB Cluster Readiness Script Tests"
-  Include ../falkordb-cluster-scripts/falkordb-cluster-readiness.sh
+Describe "FalkorDB Readiness Script Tests"
+  Include ../scripts/falkordb-readiness.sh
   Include $common_library_file
 
   init() {
@@ -36,7 +36,7 @@ Describe "FalkorDB Cluster Readiness Script Tests"
 
   cleanup_env() {
     rm -rf "$READINESS_STATE_DIR"
-    unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD READINESS_STATE_DIR
+    unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD READINESS_STATE_DIR REPLICATION_MODE
   }
 
   marker_exists() {
@@ -335,6 +335,50 @@ Describe "FalkorDB Cluster Readiness Script Tests"
         When call check_ready
         The status should be failure
         The stderr should include "replica is not in sync"
+      End
+    End
+
+    Context "when REPLICATION_MODE is follower and the source answers but the link is down"
+      redis_cli() {
+        replica_info down abc 0
+      }
+      redis_cli_with_timeout() {
+        echo "a pod that follows an outside primary must not be held back by it" >&2
+        echo "PONG"
+      }
+
+      It "is ready as soon as the server answers"
+        export REPLICATION_MODE="follower"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready (REPLICATION_MODE is follower)"
+        The stderr should equal ""
+      End
+    End
+
+    Context "when REPLICATION_MODE is fenced"
+      redis_cli() {
+        replica_info down abc 0
+      }
+
+      It "is ready as soon as the server answers"
+        export REPLICATION_MODE="fenced"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready (REPLICATION_MODE is fenced)"
+      End
+    End
+
+    Context "when REPLICATION_MODE is set and the server is loading"
+      redis_cli() {
+        echo "LOADING Redis is loading the dataset in memory"
+      }
+
+      It "is still not ready"
+        export REPLICATION_MODE="follower"
+        When call check_ready
+        The status should be failure
+        The stderr should include "falkordb is not answering"
       End
     End
 

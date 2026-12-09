@@ -1,6 +1,7 @@
 #!/bin/bash
 
-# Readiness check for a FalkorDB cluster data pod.
+# Readiness check for a FalkorDB data pod, of a shard of a cluster and of a
+# primary/replica deployment alike.
 #
 # Answering a command says the server process is up; it says nothing about
 # whether a replica holds the data. A replica that has just restarted answers
@@ -13,20 +14,28 @@
 #   replica, link up, still behind           -> not Ready
 #   replica, link down, primary answers      -> not Ready (it is syncing)
 #   replica, primary does not answer         -> Ready
+#   REPLICATION_MODE set                     -> Ready when it answers
 #
-# "Caught up" is the test the start script uses before it lets a node be
-# promoted (replica_caught_up in falkordb-cluster-server-start.sh): the link is
-# up as soon as a partial resync is accepted, before the replica has received
+# "Caught up" is the test the cluster start script uses before it lets a node
+# be promoted (replica_caught_up in falkordb-cluster-server-start.sh): the link
+# is up as soon as a partial resync is accepted, before the replica has received
 # the backlog it missed, so the replica also has to reach an offset the primary
 # held after that. It is asked for once per start of the server: after that a
 # replica under write load is always a little behind, and that must not make it
 # flap. A link that goes down later still makes it not Ready.
 #
-# The last case is deliberate. A replica with no reachable primary cannot sync,
+# A replica whose primary does not answer is Ready on purpose. It cannot sync,
 # so holding it not Ready achieves nothing. It also keeps podManagementPolicy
 # OrderedReady from deadlocking: when pod 0 is the replica and both pods are
 # down, pod 1 is only created once pod 0 is Ready. Whether such a replica may
-# be promoted is not decided here but by the start script's failover guard.
+# be promoted is not decided here but by the cluster's failover guard, or by
+# Sentinel.
+#
+# With REPLICATION_MODE set (see falkordb-start.sh) every pod is a replica of a
+# primary outside the deployment, or of nothing. No pod here is waiting to take
+# over from another, so there is no rollout to hold back, and a follower whose
+# source answers but never accepts it would otherwise keep pod 0 not Ready and
+# the rest of the deployment from being created.
 
 # This is magic for shellspec ut framework. "test" is a `test [expression]` well known as a shell command.
 # Normally test without [expression] returns false. It means that __() { :; }
@@ -52,8 +61,9 @@ test || __() {
 # It has to stay well below the probe's timeoutSeconds.
 PRIMARY_PING_TIMEOUT_SECONDS=${PRIMARY_PING_TIMEOUT_SECONDS:-2}
 # how many times, a second apart, the replica is checked against one sample of
-# its primary within a single run of the probe
-REPLICA_CATCH_UP_CHECKS=${REPLICA_CATCH_UP_CHECKS:-3}
+# its primary within a single run of the probe. With the wait for the primary
+# this has to fit the shortest probe timeout that runs this script (5 s).
+REPLICA_CATCH_UP_CHECKS=${REPLICA_CATCH_UP_CHECKS:-2}
 
 load_common_library() {
   # the common.sh scripts is mounted to the same path which is defined in the cmpd.spec.scripts
@@ -184,6 +194,10 @@ check_ready() {
   if [ "$role" != "slave" ]; then
     echo "falkordb is not answering, response: $replication_info" >&2
     return 1
+  fi
+  if ! is_empty "$REPLICATION_MODE"; then
+    echo "FalkorDB is ready (REPLICATION_MODE is $REPLICATION_MODE)"
+    return 0
   fi
 
   link_status=$(replication_info_field "$replication_info" master_link_status)

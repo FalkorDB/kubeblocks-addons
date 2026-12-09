@@ -439,11 +439,14 @@ spec:
           timeoutSeconds: 5
           successThreshold: 1
           failureThreshold: 5
+          ## A replica reports Ready only once it has caught up with its primary,
+          ## so that a rolling update does not move on to the primary while the
+          ## replica is still syncing. See the script for the cases it lets through.
           exec:
             command:
-              - sh
+              - /bin/bash
               - -c
-              - /scripts/falkordb-ping.sh
+              - /scripts/falkordb-readiness.sh
         lifecycle:
           preStop:
             exec:
