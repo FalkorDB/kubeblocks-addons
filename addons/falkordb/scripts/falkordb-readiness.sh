@@ -249,6 +249,10 @@ check_ready() {
     return 1
   fi
   if [ "$(replication_info_field "$replication_info" loading)" != "0" ]; then
+    # A server loads when it starts and when a full sync replaces its data.
+    # Either way what it had caught up with is gone, and a probe may see
+    # nothing of a resync but this.
+    forget_caught_up
     echo "falkordb is loading its data" >&2
     return 1
   fi

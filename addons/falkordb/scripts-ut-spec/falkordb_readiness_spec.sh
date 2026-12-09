@@ -190,6 +190,16 @@ Describe "FalkorDB Readiness Script Tests"
         The status should be failure
         The stderr should include "falkordb is loading its data"
       End
+
+      # a full sync in the same run of the server: the next probe may find the
+      # link up again, and must not take the old marker for it
+      It "forgets that it had caught up"
+        echo run1 > "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        When call check_ready
+        The status should be failure
+        The stderr should include "falkordb is loading its data"
+        Assert marker_missing
+      End
     End
 
     Context "when the reply does not say whether the server is loading"
