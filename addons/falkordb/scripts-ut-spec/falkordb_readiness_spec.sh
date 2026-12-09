@@ -99,9 +99,59 @@ Describe "FalkorDB Readiness Script Tests"
     End
   End
 
+  Describe "primary_is_there()"
+    Context "when the primary replied"
+      primary_port_open() {
+        echo "a primary that replied needs no connection test" >&2
+        return 1
+      }
+
+      It "is there, whatever it replied"
+        When call primary_is_there 10.0.0.9 6379 "LOADING Redis is loading the dataset in memory"
+        The status should be success
+      End
+    End
+
+    Context "when the primary did not reply but accepts a connection"
+      primary_port_open() {
+        [ "$1 $2" = "10.0.0.9 6379" ]
+      }
+
+      It "is there"
+        When call primary_is_there 10.0.0.9 6379 ""
+        The status should be success
+      End
+    End
+
+    Context "when the primary did not reply and nothing listens"
+      primary_port_open() {
+        return 1
+      }
+
+      It "is gone"
+        When call primary_is_there 10.0.0.9 6379 "Could not connect to Redis at 10.0.0.9:6379: Connection refused"
+        The status should be failure
+      End
+    End
+  End
+
+  Describe "primary_port_open()"
+    It "fails when nothing listens on the port"
+      PRIMARY_CONNECT_TIMEOUT_SECONDS=1
+      # port 1 on the loopback: nothing listens there
+      When call primary_port_open 127.0.0.1 1
+      The status should be failure
+    End
+  End
+
   Describe "check_ready()"
     BeforeEach 'setup_env'
     AfterEach 'cleanup_env'
+
+    # nothing listens at the primary's address unless a context says so
+    primary_port_open() {
+      return 1
+    }
 
     # INFO is answered while the server loads, with the role it will have
     Context "when a primary is loading its data"
@@ -339,6 +389,43 @@ Describe "FalkorDB Readiness Script Tests"
         The status should be success
         The output should include "is unreachable, reporting ready"
         Assert marker_missing
+      End
+    End
+
+    Context "when the link is up and the primary is too busy to be sampled"
+      redis_cli() {
+        replica_info up abc 400
+      }
+      redis_cli_with_timeout() {
+        return 124
+      }
+      primary_port_open() {
+        return 0
+      }
+
+      It "is not ready: the offset was never compared"
+        When call check_ready
+        The status should be failure
+        The stderr should include "could not read the offset of the primary 10.0.0.9:6379: no reply in time"
+        Assert marker_missing
+      End
+    End
+
+    Context "when the link is down and the primary is too busy to answer"
+      redis_cli() {
+        replica_info down abc 0
+      }
+      redis_cli_with_timeout() {
+        return 124
+      }
+      primary_port_open() {
+        return 0
+      }
+
+      It "is not ready: a busy primary is not a primary that is gone"
+        When call check_ready
+        The status should be failure
+        The stderr should include "replica is not in sync with its primary 10.0.0.9:6379"
       End
     End
 

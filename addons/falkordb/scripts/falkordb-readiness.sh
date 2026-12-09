@@ -14,7 +14,8 @@
 #   replica, link up, caught up              -> Ready
 #   replica, link up, still behind           -> not Ready
 #   replica, link down, primary answers      -> not Ready (it is syncing)
-#   replica, primary does not answer         -> Ready
+#   replica, primary busy (no reply in time) -> not Ready
+#   replica, primary gone (nothing listens)  -> Ready
 #   REPLICATION_MODE set                     -> Ready when it answers
 #
 # "Caught up" is the test the cluster start script uses before it lets a node
@@ -25,7 +26,7 @@
 # replica under write load is always a little behind, and that must not make it
 # flap. A link that goes down later still makes it not Ready.
 #
-# A replica whose primary does not answer is Ready on purpose. It cannot sync,
+# A replica whose primary is gone is Ready on purpose. It cannot sync,
 # so holding it not Ready achieves nothing. It also keeps podManagementPolicy
 # OrderedReady from deadlocking: when pod 0 is the replica and both pods are
 # down, pod 1 is only created once pod 0 is Ready. Whether such a replica may
@@ -114,8 +115,7 @@ replication_info_field() {
   echo "$1" | tr -d '\r' | awk -v field="$2" 'index($0, field ":") == 1 {print substr($0, length(field) + 2); exit}'
 }
 
-# Any reply from the server, even an error, proves that it is there. Only a
-# failure to connect counts as unreachable.
+# Any reply from the server, even an error, proves that it is there.
 is_server_reply() {
   case "$1" in
     PONG*|\#*|LOADING*|BUSY*|NOAUTH*|WRONGPASS*|NOPERM*|MASTERDOWN*|ERR*)
@@ -123,6 +123,28 @@ is_server_reply() {
       ;;
   esac
   return 1
+}
+
+# seconds to wait for the primary's port to accept a connection
+PRIMARY_CONNECT_TIMEOUT_SECONDS=${PRIMARY_CONNECT_TIMEOUT_SECONDS:-1}
+
+# usage: primary_port_open <host> <port>
+# A primary that is busy, with a long query say, accepts a connection and then
+# does not answer in time. That is not a primary that is gone, and a replica
+# must not be let through on it. Only the connection is tried, so TLS and
+# authentication do not matter here.
+primary_port_open() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$PRIMARY_CONNECT_TIMEOUT_SECONDS" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null
+  else
+    (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
+  fi
+}
+
+# usage: primary_is_there <host> <port> <what a command sent to it printed>
+# returns 0 when the primary replied, with anything, or at least listens
+primary_is_there() {
+  is_server_reply "$3" || primary_port_open "$1" "$2"
 }
 
 # usage: replica_reached <info replication output of the replica> <replication id> <offset>
@@ -141,7 +163,8 @@ caught_up_marker() {
 
 # usage: check_replica_caught_up <primary host> <primary port>
 # returns 0 when the replica has reached an offset the primary held when it was
-# sampled, or when the primary does not answer; 1 while the replica is behind.
+# sampled, or when the primary is gone; 1 while the replica is behind or the
+# primary is there but could not be sampled.
 check_replica_caught_up() {
   local primary_host="$1"
   local primary_port="$2"
@@ -151,8 +174,8 @@ check_replica_caught_up() {
   target_offset=$(replication_info_field "$primary_info" master_repl_offset)
   target_replid=$(replication_info_field "$primary_info" master_replid)
   if ! [[ "$target_offset" =~ ^[0-9]+$ ]] || is_empty "$target_replid"; then
-    if is_server_reply "$primary_info"; then
-      echo "could not read the offset of the primary $primary_host:$primary_port: $primary_info" >&2
+    if primary_is_there "$primary_host" "$primary_port" "$primary_info"; then
+      echo "could not read the offset of the primary $primary_host:$primary_port: ${primary_info:-no reply in time}" >&2
       return 1
     fi
     echo "the primary $primary_host:$primary_port is unreachable, reporting ready"
@@ -223,7 +246,7 @@ check_ready() {
     return 0
   fi
 
-  if is_server_reply "$(redis_cli_with_timeout "$PRIMARY_PING_TIMEOUT_SECONDS" "$primary_host" "$primary_port" ping 2>&1)"; then
+  if primary_is_there "$primary_host" "$primary_port" "$(redis_cli_with_timeout "$PRIMARY_PING_TIMEOUT_SECONDS" "$primary_host" "$primary_port" ping 2>&1)"; then
     echo "replica is not in sync with its primary $primary_host:$primary_port (master_link_status:$link_status)" >&2
     return 1
   fi
