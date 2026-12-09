@@ -269,6 +269,12 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       return 0
     }
 
+    # Time stands still unless a context moves it, so no example depends on how
+    # fast it runs: a handover that does not complete ends with its last attempt.
+    handover_clock() {
+      echo 100
+    }
+
     Context "when the timeout command is not available"
       timeout_available() {
         return 1
