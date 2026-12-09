@@ -245,6 +245,36 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     End
   End
 
+  Describe "replica_follows()"
+    service_port=6379
+    redis_cli_exec() {
+      [ "$*" = "pod-1.svc 6379 cluster nodes" ] || return 1
+      printf 'aaa 10.0.0.1:6379@16379 master - 0 0 1 connected 0-5460\r\n'
+      printf 'ccc 10.0.0.3:6379@16379 master - 0 0 2 connected 5461-10922\r\n'
+      printf 'bbb 10.0.0.2:6379@16379 myself,slave aaa 0 0 1 connected\r\n'
+    }
+
+    It "is true for the primary the pod names as its own"
+      When call replica_follows pod-1.svc aaa
+      The status should be success
+    End
+
+    It "is false for another primary of the cluster"
+      When call replica_follows pod-1.svc ccc
+      The status should be failure
+    End
+
+    It "is false when this primary's id is not known"
+      When call replica_follows pod-1.svc ""
+      The status should be failure
+    End
+
+    It "is false when the pod does not answer"
+      When call replica_follows pod-2.svc aaa
+      The status should be failure
+    End
+  End
+
   Describe "handover_primary_before_stop()"
     setup_env() {
       export SERVICE_PORT="6379"
@@ -266,6 +296,11 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
 
     # the commands themselves are mocked; a context says so when it is missing
     timeout_available() {
+      return 0
+    }
+
+    # the other pod is this primary's replica unless a context says otherwise
+    replica_follows() {
       return 0
     }
 
@@ -388,6 +423,31 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
         The status should be success
         The output should include "handover done"
         The contents of file "$state_dir/calls" should not include "fdb-shard-abc-0.fdb-shard-abc-headless.default.svc 6379 cluster failover"
+      End
+    End
+
+    Context "when the pod with this primary's data follows another primary"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          "localhost cluster myid") echo "aaa" ;;
+          *"info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n' ;;
+        esac
+      }
+      replica_follows() {
+        echo "$*" >> "$state_dir/follows"
+        return 1
+      }
+
+      It "does not ask it to take over"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "does not name this primary as the node it replicates"
+        The output should include "no replica of this shard can take over"
+        The result of function failover_calls should equal 0
+        The contents of file "$state_dir/follows" should equal "fdb-shard-abc-1.fdb-shard-abc-headless.default.svc aaa"
       End
     End
 

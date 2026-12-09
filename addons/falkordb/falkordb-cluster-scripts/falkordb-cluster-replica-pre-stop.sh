@@ -148,6 +148,23 @@ replica_state() {
   fi
 }
 
+# replica_follows <fqdn> <node id of this primary>
+# Whether the pod itself names this primary as the node it replicates. The
+# replication id and offset say a pod holds this primary's data, not that it is
+# this primary's replica now, and a CLUSTER FAILOVER sent to a replica of
+# another primary takes over that one. Not confirmed counts as no.
+replica_follows() {
+  local nodes
+  if is_empty "$2"; then
+    return 1
+  fi
+  nodes=$(redis_cli_exec "$1" "$service_port" cluster nodes 2>/dev/null) || true
+  # <id> <addr> <flags> <master> ...
+  echo "$nodes" | tr -d '\r' | awk -v id="$2" '
+    $3 ~ /myself/ {found = ($4 == id)}
+    END {exit !found}'
+}
+
 # Hand the shard over to an in-sync replica before this primary stops.
 #
 # KubeBlocks calls the switchover action before it deletes a primary, but it
@@ -202,7 +219,8 @@ handover_primary_before_stop() {
 
   local attempt=0
   local next_request=0
-  local replica_syncing result local_info
+  local replica_syncing result local_info candidate primary_id
+  primary_id=$(redis_cli_exec localhost "$service_port" cluster myid 2>/dev/null | tr -d '\r') || true
   # the attempts bound the loop where time does not pass (the unit tests)
   while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$(handover_clock)" -lt "$handover_deadline" ]; do
     # sampled before the replicas are asked: one that has reached this offset
@@ -221,7 +239,12 @@ handover_primary_before_stop() {
           replica_syncing="true"
           break
         fi
-        case "$(replica_state "$pod_fqdn" "$(replication_field "$local_info" "master_replid")" "$(replication_field "$local_info" "master_repl_offset")")" in
+        candidate=$(replica_state "$pod_fqdn" "$(replication_field "$local_info" "master_replid")" "$(replication_field "$local_info" "master_repl_offset")")
+        if [ "$candidate" = "in_sync" ] && ! replica_follows "$pod_fqdn" "$primary_id"; then
+          echo "$pod_fqdn does not name this primary as the node it replicates, not asking it"
+          candidate="other"
+        fi
+        case "$candidate" in
           in_sync)
             result=$(redis_cli_exec "$pod_fqdn" "$service_port" cluster failover 2>&1) || true
             echo "requested a failover to $pod_fqdn: $result"
