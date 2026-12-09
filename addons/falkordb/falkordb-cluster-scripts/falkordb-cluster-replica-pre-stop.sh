@@ -109,15 +109,26 @@ primary_owns_slots() {
     END {exit !found}'
 }
 
-# replica_state <fqdn>
-# prints in_sync, syncing, or other (not a replica, or it does not answer)
+# replica_state <fqdn> <replication id of the primary> <offset of the primary>
+# prints in_sync, syncing, or other (not a replica, or it does not answer).
+# A replica is in sync when its link is up and it has reached the offset this
+# primary held when it was sampled, in the same replication history. The link
+# alone is not enough: it is up as soon as a partial resync is accepted, before
+# the replica has received the backlog it missed. A manual failover would not
+# lose anything with such a replica, it waits for it to catch up, but it pauses
+# this primary's writes while it waits and gives up after 5 s.
 replica_state() {
-  local replication_info role
+  local replication_info role offset
   replication_info=$(redis_cli_exec "$1" "$service_port" info replication 2>/dev/null) || true
   role=$(replication_field "$replication_info" "role")
   if [ "$role" != "slave" ]; then
     echo "other"
-  elif [ "$(replication_field "$replication_info" "master_link_status")" = "up" ]; then
+    return
+  fi
+  offset=$(replication_field "$replication_info" "slave_repl_offset")
+  if [ "$(replication_field "$replication_info" "master_link_status")" = "up" ] &&
+    ! is_empty "$2" && [ "$(replication_field "$replication_info" "master_replid")" = "$2" ] &&
+    [[ "$offset" =~ ^[0-9]+$ ]] && [[ "$3" =~ ^[0-9]+$ ]] && [ "$offset" -ge "$3" ]; then
     echo "in_sync"
   else
     echo "syncing"
@@ -170,10 +181,13 @@ handover_primary_before_stop() {
 
   local attempt=0
   local next_request=0
-  local replica_syncing result
+  local replica_syncing result local_info
   # the attempts bound the loop where time does not pass (the unit tests)
   while [ "$attempt" -lt "$PRIMARY_HANDOVER_TIMEOUT_SECONDS" ] && [ "$SECONDS" -lt "$handover_deadline" ]; do
-    if [ "$(replication_role localhost "$service_port")" = "slave" ]; then
+    # sampled before the replicas are asked: one that has reached this offset
+    # since then has caught up
+    local_info=$(redis_cli_exec localhost "$service_port" info replication 2>/dev/null) || true
+    if [ "$(replication_field "$local_info" "role")" = "slave" ]; then
       echo "handover done, this pod is now a replica"
       return 0
     fi
@@ -186,7 +200,7 @@ handover_primary_before_stop() {
           replica_syncing="true"
           break
         fi
-        case "$(replica_state "$pod_fqdn")" in
+        case "$(replica_state "$pod_fqdn" "$(replication_field "$local_info" "master_replid")" "$(replication_field "$local_info" "master_repl_offset")")" in
           in_sync)
             result=$(redis_cli_exec "$pod_fqdn" "$service_port" cluster failover 2>&1) || true
             echo "requested a failover to $pod_fqdn: $result"
@@ -207,8 +221,12 @@ handover_primary_before_stop() {
       fi
     fi
 
-    sleep_when_ut_mode_false 1
     attempt=$((attempt + 1))
+    # never sleep past the deadline
+    if [ $((SECONDS + 1)) -gt "$handover_deadline" ]; then
+      break
+    fi
+    sleep_when_ut_mode_false 1
   done
 
   echo "handover did not complete within ${PRIMARY_HANDOVER_TIMEOUT_SECONDS}s, stopping anyway"

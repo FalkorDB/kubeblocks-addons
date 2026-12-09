@@ -9,6 +9,7 @@
 # pod as available during a rolling update and moves on to the primary, so a
 # replica must not report Ready before it has caught up.
 #
+#   loading its data                         -> not Ready
 #   primary                                  -> Ready when it answers
 #   replica, link up, caught up              -> Ready
 #   replica, link up, still behind           -> not Ready
@@ -183,17 +184,23 @@ check_ready() {
   local replication_info role link_status primary_host primary_port
 
   # one command in the common case: a server that is building a large index can
-  # take seconds to answer each one
-  replication_info=$(redis_cli localhost "$service_port" info replication 2>&1)
+  # take seconds to answer each one. INFO is answered while the server loads its
+  # data, when PING and every other command get LOADING, so the persistence
+  # section is read with it and loading has to be over.
+  replication_info=$(redis_cli localhost "$service_port" info replication persistence 2>&1)
   role=$(replication_info_field "$replication_info" role)
 
+  if [ "$role" != "master" ] && [ "$role" != "slave" ]; then
+    echo "falkordb is not answering, response: $replication_info" >&2
+    return 1
+  fi
+  if [ "$(replication_info_field "$replication_info" loading)" != "0" ]; then
+    echo "falkordb is loading its data" >&2
+    return 1
+  fi
   if [ "$role" = "master" ]; then
     echo "FalkorDB is ready"
     return 0
-  fi
-  if [ "$role" != "slave" ]; then
-    echo "falkordb is not answering, response: $replication_info" >&2
-    return 1
   fi
   if ! is_empty "$REPLICATION_MODE"; then
     echo "FalkorDB is ready (REPLICATION_MODE is $REPLICATION_MODE)"

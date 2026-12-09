@@ -48,12 +48,12 @@ Describe "FalkorDB Readiness Script Tests"
   }
 
   primary_info() {
-    printf '# Replication\r\nrole:master\r\nconnected_slaves:1\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n' "${1:-abc}" "${2:-1000}"
+    printf '# Replication\r\nrole:master\r\nconnected_slaves:1\r\nmaster_replid:%s\r\nmaster_repl_offset:%s\r\n# Persistence\r\nloading:%s\r\n' "${1:-abc}" "${2:-1000}" "${3:-0}"
   }
 
-  # usage: replica_info <link status> <replication id> <offset>
+  # usage: replica_info <link status> <replication id> <offset> <loading>
   replica_info() {
-    printf '# Replication\r\nrole:slave\r\nmaster_host:10.0.0.9\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n' "$1" "${3:-0}" "${2:-abc}"
+    printf '# Replication\r\nrole:slave\r\nmaster_host:10.0.0.9\r\nmaster_port:6379\r\nmaster_link_status:%s\r\nslave_repl_offset:%s\r\nmaster_replid:%s\r\n# Persistence\r\nloading:%s\r\n' "$1" "${3:-0}" "${2:-abc}" "${4:-0}"
   }
 
   Describe "redis_cli()"
@@ -103,15 +103,57 @@ Describe "FalkorDB Readiness Script Tests"
     BeforeEach 'setup_env'
     AfterEach 'cleanup_env'
 
-    Context "when the server is loading its data"
+    # INFO is answered while the server loads, with the role it will have
+    Context "when a primary is loading its data"
       redis_cli() {
-        echo "LOADING Redis is loading the dataset in memory"
+        primary_info abc 1000 1
       }
 
       It "is not ready"
         When call check_ready
         The status should be failure
-        The stderr should include "falkordb is not answering"
+        The stderr should include "falkordb is loading its data"
+      End
+    End
+
+    Context "when a replica is loading its data"
+      redis_cli() {
+        replica_info up abc 1000 1
+      }
+
+      It "is not ready, even with its link up and after it caught up once"
+        touch "$READINESS_STATE_DIR/falkordb-replica-caught-up"
+        When call check_ready
+        The status should be failure
+        The stderr should include "falkordb is loading its data"
+      End
+    End
+
+    Context "when the reply does not say whether the server is loading"
+      redis_cli() {
+        printf 'role:master\r\n'
+      }
+
+      It "is not ready"
+        When call check_ready
+        The status should be failure
+        The stderr should include "falkordb is loading its data"
+      End
+    End
+
+    Context "when the server asks for the persistence section too"
+      redis_cli() {
+        if [ "$*" != "localhost 6379 info replication persistence" ]; then
+          echo "ERR unexpected command: $*"
+          return 0
+        fi
+        primary_info
+      }
+
+      It "reads both sections in one command"
+        When call check_ready
+        The status should be success
+        The output should include "FalkorDB is ready"
       End
     End
 
@@ -371,14 +413,14 @@ Describe "FalkorDB Readiness Script Tests"
 
     Context "when REPLICATION_MODE is set and the server is loading"
       redis_cli() {
-        echo "LOADING Redis is loading the dataset in memory"
+        replica_info down abc 0 1
       }
 
       It "is still not ready"
         export REPLICATION_MODE="follower"
         When call check_ready
         The status should be failure
-        The stderr should include "falkordb is not answering"
+        The stderr should include "falkordb is loading its data"
       End
     End
 

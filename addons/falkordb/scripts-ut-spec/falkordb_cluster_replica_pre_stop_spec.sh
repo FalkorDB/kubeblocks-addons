@@ -267,7 +267,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
     Context "when this pod is a replica"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
-        printf 'role:slave\nmaster_link_status:up\n'
+        printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n'
       }
 
       It "does nothing"
@@ -282,7 +282,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$3" in
-          info) printf 'role:master\n' ;;
+          info) printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           cluster) echo "aaa 10.0.0.1:6379@16379 myself,master - 0 0 1 connected" ;;
         esac
       }
@@ -299,7 +299,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$3" in
-          info) printf 'role:master\n' ;;
+          info) printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           cluster) cluster_nodes_reply ;;
         esac
       }
@@ -320,13 +320,13 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
         case "$1 $3 $4" in
           "localhost info replication")
             if grep -q "cluster failover" "$state_dir/calls"; then
-              printf 'role:slave\nmaster_link_status:up\n'
+              printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n'
             else
-              printf 'role:master\n'
+              printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n'
             fi
             ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
-          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\n' ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n' ;;
           fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
         esac
       }
@@ -353,9 +353,9 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
         case "$1 $3 $4" in
           "localhost info replication")
             if grep -q "cluster failover" "$state_dir/calls"; then
-              printf 'role:slave\nmaster_link_status:up\n'
+              printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n'
             else
-              printf 'role:master\n'
+              printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n'
             fi
             ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
@@ -364,7 +364,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
             if [ "$(grep -c "fdb-shard-abc-1.* info replication" "$state_dir/calls")" -le 3 ]; then
               printf 'role:slave\nmaster_link_status:down\n'
             else
-              printf 'role:slave\nmaster_link_status:up\n'
+              printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n'
             fi
             ;;
           fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
@@ -379,11 +379,82 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       End
     End
 
+    Context "when the replica's link is up but it is still behind this primary"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:400\n' ;;
+          fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
+        esac
+      }
+
+      It "does not ask for a failover that would only pause the writes"
+        PRIMARY_HANDOVER_TIMEOUT_SECONDS=4
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover did not complete within 4s"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when the replica is on another replication history"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:old\nslave_repl_offset:9000\n' ;;
+          fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
+        esac
+      }
+
+      It "does not take its offset for a sign that it caught up"
+        PRIMARY_HANDOVER_TIMEOUT_SECONDS=3
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover did not complete within 3s"
+        The result of function failover_calls should equal 0
+      End
+    End
+
+    Context "when the replica catches up with the offset while the hook waits"
+      redis_cli_exec() {
+        echo "$*" >> "$state_dir/calls"
+        case "$1 $3 $4" in
+          "localhost info replication")
+            if grep -q "cluster failover" "$state_dir/calls"; then
+              printf 'role:slave\nmaster_link_status:up\n'
+            else
+              printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n'
+            fi
+            ;;
+          "localhost cluster nodes") cluster_nodes_reply ;;
+          fdb-shard-abc-1.*" info replication")
+            if [ "$(grep -c "fdb-shard-abc-1.* info replication" "$state_dir/calls")" -le 2 ]; then
+              printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:400\n'
+            else
+              printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n'
+            fi
+            ;;
+          fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
+        esac
+      }
+
+      It "fails over then"
+        When call handover_primary_before_stop
+        The status should be success
+        The output should include "handover done"
+        The result of function failover_calls should equal 1
+      End
+    End
+
     Context "when the replica never gets in sync"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$1 $3 $4" in
-          "localhost info replication") printf 'role:master\n' ;;
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
           fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:down\n' ;;
         esac
@@ -402,7 +473,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$1 $3 $4" in
-          "localhost info replication") printf 'role:master\n' ;;
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
           *) return 1 ;;
         esac
@@ -422,7 +493,7 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$1 $3 $4" in
-          "localhost info replication") printf 'role:master\n' ;;
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
         esac
       }
@@ -450,9 +521,9 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$1 $3 $4" in
-          "localhost info replication") printf 'role:master\n' ;;
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
-          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\n' ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n' ;;
           fdb-shard-abc-1.*" cluster failover") echo "ERR Master is down or failed, please use CLUSTER FAILOVER FORCE" ;;
         esac
       }
@@ -470,9 +541,9 @@ Describe "FalkorDB Cluster Replica Pre-Stop Script Tests"
       redis_cli_exec() {
         echo "$*" >> "$state_dir/calls"
         case "$1 $3 $4" in
-          "localhost info replication") printf 'role:master\n' ;;
+          "localhost info replication") printf 'role:master\nmaster_replid:abc\nmaster_repl_offset:1000\n' ;;
           "localhost cluster nodes") cluster_nodes_reply ;;
-          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\n' ;;
+          fdb-shard-abc-1.*" info replication") printf 'role:slave\nmaster_link_status:up\nmaster_replid:abc\nslave_repl_offset:1000\n' ;;
           fdb-shard-abc-1.*" cluster failover") echo "OK" ;;
         esac
       }
