@@ -155,15 +155,20 @@ check_redis_server_ready() {
   local max_retry=10
   local retry_interval=5
   check_ready_cmd="redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port ping"
+  ## the copy that is logged is built with the mask in place of the password, never
+  ## by replacing the password in the real command: that replacement reads the
+  ## password as a pattern, and one holding * ? or [ could be left unmasked
+  local logging_mask_check_ready_cmd="$check_ready_cmd"
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     check_ready_cmd="redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a $REDIS_DEFAULT_PASSWORD ping"
+    logging_mask_check_ready_cmd="redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a ******** ping"
   fi
   output=$($check_ready_cmd)
   ## read the status before set_xtrace_when_ut_mode_false replaces it
   status=$?
   set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ] || [ "$output" != "PONG" ] ; then
-    echo "Failed to execute the check ready command: $check_ready_cmd" >&2
+    echo "Failed to execute the check ready command: $logging_mask_check_ready_cmd" >&2
     return 1
   fi
 }

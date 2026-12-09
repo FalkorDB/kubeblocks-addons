@@ -189,6 +189,57 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
       The status should be failure
       The stderr should include "Failed to execute the check ready command"
     End
+
+    Describe "with a default account password"
+      setup() {
+        REDIS_DEFAULT_PASSWORD="ut-secret-pass"
+        redis_cli_args_file=$(mktemp)
+      }
+      Before "setup"
+
+      un_setup() {
+        rm -f "$redis_cli_args_file"
+        unset REDIS_DEFAULT_PASSWORD redis_cli_args_file
+      }
+      After "un_setup"
+
+      # redis-cli runs inside $(...), so what it was given is kept in a file
+      redis-cli() {
+        echo "$*" > "$redis_cli_args_file"
+        return 1
+      }
+
+      It "masks the password in the failure message"
+        When call check_redis_server_ready "172.0.0.1" "6379"
+        The status should be failure
+        The stderr should include "Failed to execute the check ready command: redis-cli"
+        The stderr should include "-h 172.0.0.1 -p 6379 -a ******** ping"
+        The stderr should not include "ut-secret-pass"
+        The stdout should not include "ut-secret-pass"
+        # the command that ran still carried the real password
+        The contents of file "$redis_cli_args_file" should include "-a ut-secret-pass ping"
+      End
+
+      It "masks a password that holds pattern characters"
+        REDIS_DEFAULT_PASSWORD="ut*[se]cret?pass"
+        When call check_redis_server_ready "172.0.0.1" "6379"
+        The status should be failure
+        The stderr should include "-a ******** ping"
+        The stderr should not include "cret"
+      End
+    End
+
+    It "prints the plain command in the failure message when no password is set"
+      unset REDIS_DEFAULT_PASSWORD
+      redis-cli() {
+        return 1
+      }
+
+      When call check_redis_server_ready "172.0.0.1" "6379"
+      The status should be failure
+      The stderr should include "-h 172.0.0.1 -p 6379 ping"
+      The stderr should not include "********"
+    End
   End
 
   Describe "get_cluster_id()"
