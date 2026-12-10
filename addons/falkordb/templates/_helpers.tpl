@@ -232,6 +232,10 @@ Generate scripts configmap
 falkordb-account.sh: |-
 {{- $.Files.Get "scripts/falkordb-account.sh" | nindent 2 }}
 {{- end }}
+{{- if $.Files.Get "scripts/falkordb-readiness.sh" }}
+falkordb-readiness.sh: |-
+{{- $.Files.Get "scripts/falkordb-readiness.sh" | nindent 2 }}
+{{- end }}
 {{- if $.Files.Get "scripts/reload-parameter.sh" }}
 reload-parameter.sh: |-
 {{- $.Files.Get "scripts/reload-parameter.sh" | nindent 2 }}
