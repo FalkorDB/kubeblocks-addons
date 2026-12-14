@@ -577,9 +577,7 @@ spec:
           ## replica is still syncing. See the script for the cases it lets through.
           exec:
             command:
-              - /bin/bash
-              - -c
-              - /scripts/falkordb-readiness.sh
+              {{- include "falkordb.readinessProbeCommand" $ | nindent 14 }}
         lifecycle:
           preStop:
             exec:

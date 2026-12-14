@@ -242,6 +242,30 @@ reload-parameter.sh: |-
 {{- end }}
 {{- end }}
 
+{{/*
+The command of the servers' readiness probe.
+
+Every pod of a component mounts the same scripts ConfigMap, and KubeBlocks
+renders it from the definition a component is moving to before it replaces the
+pods. A pod not replaced yet therefore runs this command against the scripts of
+another addon version. One from before the readiness script existed only has
+the ping script, which was its readiness probe: fall back to that rather than
+fail on a missing file, which leaves the pod unready, and KubeBlocks does not
+replace a pod that is not ready, so the move never finishes.
+
+A probe or hook must only name a script every version a pod can meet has, or
+check for it first like this.
+*/}}
+{{- define "falkordb.readinessProbeCommand" -}}
+- /bin/bash
+- -c
+- |
+  if [ -f /scripts/falkordb-readiness.sh ]; then
+    exec /scripts/falkordb-readiness.sh
+  fi
+  exec /scripts/falkordb-ping.sh
+{{- end }}
+
 {{- define "falkordb.config.reconfigureAction" -}}
 {{- $container := .container | default "falkordb" -}}
 reconfigure:
