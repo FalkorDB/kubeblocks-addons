@@ -367,7 +367,19 @@ Describe "falkordb-promote.sh"
     The stderr should include "if its role is slave, CLIENT UNPAUSE is all it needs"
     The stderr should include "REPLICAOF $P0 6379 first"
     The stderr should not include "fenced.invalid"
-    The result of function calls should not include "CLIENT UNPAUSE"
+    The result of function calls should not include "$P1 CLIENT UNPAUSE"
+  End
+
+  It "lifts a pause an earlier run left on the pod it promotes"
+    # The earlier run left this pod, then the pod ahead, a paused master.
+    pod "$P0" master 600
+    pod "$P1" slave 600
+    pod "$P2" slave 600
+    When call promote
+    The status should be success
+    The stdout should include "$P0 already runs as master"
+    The result of function calls should include "$P0 CLIENT UNPAUSE"
+    The result of function calls should not include "$P1 CLIENT UNPAUSE"
   End
 
   It "takes a pod that already follows the promoted one as pointed at it"

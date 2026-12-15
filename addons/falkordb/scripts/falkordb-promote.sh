@@ -511,6 +511,12 @@ promote_target() {
   else
     echo "$target_fqdn already runs as master."
   fi
+  # A run that failed may have left this pod paused: it was the pod ahead
+  # then, stayed a master when the rollback couldn't make it a replica again,
+  # and took the primary role with that. Promoted, it is the one pod that
+  # must take writes, so it doesn't wait for that pause to run out.
+  promote_cli_ok "$target_fqdn" CLIENT UNPAUSE ||
+    echo "Warning: couldn't lift a pause an earlier run may have left on $target_fqdn; if it holds writes back, run CLIENT UNPAUSE there." >&2
 
   for fqdn in "${!pod_role[@]}"; do
     # Recorded only when this run changes it, with what it was, so a run

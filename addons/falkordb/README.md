@@ -1797,7 +1797,9 @@ It runs on the pod that holds the `primary` role and:
    waiting rather than writing to it. A promotion that fails
    points it back at `fenced.invalid`, and leaves it paused, with a warning,
    if that fails; one that is killed in between leaves it a master, which
-   the next run refuses until it is pointed back by hand.
+   the next run refuses until it is pointed back by hand, unless the
+   `primary` role has moved to it: then the next run promotes that pod, and
+   lifts its pause.
    Offsets are only compared, not replication IDs: a pod restarted fenced
    keeps its offset but gets a new replication ID. So a pod left on another
    history of the source, one cut off while the source failed over, can't be
