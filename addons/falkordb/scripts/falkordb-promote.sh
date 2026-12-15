@@ -413,26 +413,41 @@ roll_back() {
   done
   # Last: by now the pod that ran as master for the catch-up should be a
   # replica again, and refuse writes on its own.
-  unpause_pods
+  for fqdn in $paused_pods; do
+    prev="${pod_master[$fqdn]:-fenced.invalid 6379}"
+    # shellcheck disable=SC2086 # "host port"
+    paused_pods="$fqdn" unpause_pods $prev
+  done
+  paused_pods=""
 }
 
-# Lifts the pause catch_up put on the pod ahead, but only from a pod that
-# says it is a replica again: one that still runs as master, because the
+# unpause_pods <host> <port>: lifts the pause catch_up put on the pod ahead,
+# which should replicate from <host> <port> by now, but only once that pod
+# says it is a replica again. One that still runs as master, because the
 # REPLICAOF that should have ended that failed, would take writes the moment
-# the pause is lifted, and the role probe gives a master the primary role. It
-# stays paused, and the operator is told to fence it before the pause runs
-# out. A pause that can't be lifted runs out by itself.
+# the pause is lifted, and the role probe gives a master the primary role: it
+# stays paused, and the operator is told to make it a replica before the pause
+# runs out. One that doesn't say what it runs as stays paused too, and the
+# operator is told to look first: it may well be the replica it should be. A
+# pause that can't be lifted runs out by itself.
 unpause_pods() {
-  local fqdn info role
+  local fqdn info role master="$1 $2"
+  local left="for up to $(( PROMOTE_CATCH_UP_TIMEOUT + PROMOTE_PAUSE_MARGIN ))s from when the catch-up started"
   for fqdn in $paused_pods; do
     info=$(promote_cli "$fqdn" INFO replication 2>/dev/null) || info=""
     role=$(info_field "$info" role)
-    if [ "$role" != slave ]; then
-      echo "Warning: $fqdn runs as ${role:-nothing it can say}, not as a replica, so its client writes stay paused, for up to $(( PROMOTE_CATCH_UP_TIMEOUT + PROMOTE_PAUSE_MARGIN ))s from when the catch-up started. Before then, run REPLICAOF fenced.invalid 6379 there, then CLIENT UNPAUSE, or it takes writes as a master." >&2
-      continue
-    fi
-    promote_cli_ok "$fqdn" CLIENT UNPAUSE ||
-      echo "Warning: couldn't lift the pause on $fqdn; its client writes stay paused until it runs out, or run CLIENT UNPAUSE there." >&2
+    case "$role" in
+      slave)
+        promote_cli_ok "$fqdn" CLIENT UNPAUSE ||
+          echo "Warning: couldn't lift the pause on $fqdn; its client writes stay paused until it runs out, or run CLIENT UNPAUSE there." >&2
+        ;;
+      master)
+        echo "Warning: $fqdn still runs as master, so its client writes stay paused, $left. Before then, run REPLICAOF $master there, then CLIENT UNPAUSE, or it takes writes as a master." >&2
+        ;;
+      *)
+        echo "Warning: $fqdn didn't say whether it runs as a replica, so its client writes stay paused, $left. Run INFO replication there: if its role is slave, CLIENT UNPAUSE is all it needs; if it is master, run REPLICAOF $master first, before the pause runs out." >&2
+        ;;
+    esac
   done
   paused_pods=""
 }
@@ -491,7 +506,7 @@ promote_target() {
         return 1
       fi
       followed="$ahead"
-      unpause_pods
+      unpause_pods "$primary_host" "$primary_port"
     fi
   else
     echo "$target_fqdn already runs as master."

@@ -344,8 +344,29 @@ Describe "falkordb-promote.sh"
     The status should be failure
     The stdout should include "ahead of"
     The stderr should include "couldn't point $P1 back at fenced.invalid 6379"
-    The stderr should include "$P1 runs as master, not as a replica, so its client writes stay paused"
+    The stderr should include "$P1 still runs as master, so its client writes stay paused"
+    The stderr should include "run REPLICAOF fenced.invalid 6379 there, then CLIENT UNPAUSE"
     The contents of file "$STATE/$P1.role" should eq "master"
+    The result of function calls should not include "CLIENT UNPAUSE"
+  End
+
+  It "doesn't tell the operator to fence a pod that only failed to say its role"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    # The pod ahead follows the promoted pod, then doesn't answer INFO.
+    info_field() {
+      if [ "$2" = role ] && [ -f "$STATE/$P1.followed" ] && [[ "$1" == *"master_host:$P0"* ]]; then return 0; fi
+      printf '%s\n' "$1" | tr -d '\r' | awk -F: -v key="$2" '$1 == key { print $2; exit }'
+    }
+    touch "$STATE/$P1.followed"
+    When call promote
+    The status should be success
+    The stdout should include "$P1 replicates from $P0:6379"
+    The stderr should include "$P1 didn't say whether it runs as a replica"
+    The stderr should include "if its role is slave, CLIENT UNPAUSE is all it needs"
+    The stderr should include "REPLICAOF $P0 6379 first"
+    The stderr should not include "fenced.invalid"
     The result of function calls should not include "CLIENT UNPAUSE"
   End
 
