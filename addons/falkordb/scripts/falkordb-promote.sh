@@ -6,7 +6,8 @@
 #
 # 1. Every pod that answers reports its replication offset. If another pod
 #    received more of the old source's stream than this one, this pod catches
-#    up from it first, so no write any pod holds is lost.
+#    up from it first, so no write any pod holds is lost. That pod runs as
+#    master, with client writes paused, while this one catches up.
 # 2. This pod runs REPLICAOF NO ONE and the others replicate from it. Their
 #    replica-priority goes back to 100, so Sentinel can fail over to them.
 # 3. With sentinels, the sentinel account gets SLAVEOF and REPLICAOF back and
@@ -25,6 +26,9 @@ test || __() {
 # Seconds this pod may take to catch up with a pod that is ahead of it.
 PROMOTE_CATCH_UP_TIMEOUT="${PROMOTE_CATCH_UP_TIMEOUT:-300}"
 PROMOTE_POLL_SECONDS="${PROMOTE_POLL_SECONDS:-2}"
+# Seconds the pod ahead keeps client writes paused past the catch-up timeout,
+# for the steps between the catch-up and the pod following the promoted one.
+PROMOTE_PAUSE_MARGIN="${PROMOTE_PAUSE_MARGIN:-60}"
 
 load_common_library() {
   # the common library and the register script are written by the OpsDefinition
@@ -195,11 +199,26 @@ resolve_primary_addr() {
 
 # catch_up <fqdn of the pod ahead> <its offset>: this pod replicates from that
 # pod until it holds as much, then stops.
+#
+# A replica whose own link is down refuses to serve a sync (-NOMASTERLINK),
+# and a fenced pod's link, to fenced.invalid, is never up: the pod ahead has to
+# run as master for this pod to replicate from it. It is the master only until
+# promote_target points it at this pod, and its client writes are paused for
+# that time, so it takes no write this pod would then drop. The pause does not
+# stop REPLICAOF or the replication stream, and runs out on its own if this
+# script dies before it lifts it.
 catch_up() {
   local ahead="$1" ahead_offset="$2" deadline info link offset
   echo "pod $ahead is ahead of $target_fqdn (offset $ahead_offset against ${pod_offset[$target_fqdn]}); catching up from it first."
-  promote_cli_ok "$target_fqdn" REPLICAOF "$ahead" "${SERVICE_PORT:-6379}" || return 1
+  # Recorded before the command, so a pause that took effect behind a lost
+  # reply is lifted too.
+  paused_pods="$paused_pods $ahead"
+  promote_cli_ok "$ahead" CLIENT PAUSE "$(( (PROMOTE_CATCH_UP_TIMEOUT + PROMOTE_PAUSE_MARGIN) * 1000 ))" WRITE || return 1
+  changed_masters="$changed_masters $ahead"
+  promote_cli_ok "$ahead" REPLICAOF NO ONE || return 1
+  echo "$ahead runs as master, its client writes paused, until $target_fqdn has caught up."
   changed_masters="$changed_masters $target_fqdn"
+  promote_cli_ok "$target_fqdn" REPLICAOF "$ahead" "${SERVICE_PORT:-6379}" || return 1
   deadline=$(( $(date +%s) + PROMOTE_CATCH_UP_TIMEOUT ))
   while :; do
     # Polled for minutes: a trace of every call would only be noise. The
@@ -319,6 +338,7 @@ promote() {
   # it fails, so the cluster stays fenced.
   declare -gA default_grants=()
   changed_masters=""
+  paused_pods=""
   priority_pods=""
   declare -gA prev_priority=()
   declare -gA sentinel_grants=()
@@ -379,6 +399,20 @@ roll_back() {
     promote_cli_ok "$fqdn" REPLICAOF ${prev:-fenced.invalid 6379} ||
       echo "Warning: couldn't point $fqdn back at ${prev:-fenced.invalid 6379}; run REPLICAOF ${prev:-fenced.invalid 6379} there." >&2
   done
+  # Last: by now the pod that ran as master for the catch-up is a replica
+  # again, and refuses writes on its own.
+  unpause_pods
+}
+
+# Lifts the pause catch_up put on the pod ahead, once that pod replicates
+# again. A pause that can't be lifted runs out by itself.
+unpause_pods() {
+  local fqdn
+  for fqdn in $paused_pods; do
+    promote_cli_ok "$fqdn" CLIENT UNPAUSE ||
+      echo "Warning: couldn't lift the pause on $fqdn; its client writes stay paused until it runs out, or run CLIENT UNPAUSE there." >&2
+  done
+  paused_pods=""
 }
 
 revoke_grants() {
@@ -450,6 +484,7 @@ promote_target() {
       echo "$fqdn replicates from $primary_host:$primary_port."
     fi
   done
+  unpause_pods
 
   if ! is_empty "$SENTINEL_COMPONENT_NAME"; then
     register_promoted_pod || return 1
