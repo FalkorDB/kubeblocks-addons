@@ -1791,11 +1791,13 @@ It runs on the pod that holds the `primary` role and:
    old source's stream, this pod replicates from it until it has caught up.
    A fenced replica can't serve a sync, so the pod ahead runs as master for
    that time, with its client writes paused (`CLIENT PAUSE … WRITE`), and
-   becomes a replica of this pod in the next step. The `primary` role can
+   becomes a replica of this pod straight after it is promoted. A promotion
+   that finds the pause may have run out before then fails. The `primary` role can
    move to it for that time; the pause keeps a client that follows the role
    waiting rather than writing to it. A promotion that fails
-   points it back at `fenced.invalid`; one that is killed in between leaves
-   it a master, which the next run refuses until it is pointed back by hand.
+   points it back at `fenced.invalid`, and leaves it paused, with a warning,
+   if that fails; one that is killed in between leaves it a master, which
+   the next run refuses until it is pointed back by hand.
    Offsets are only compared, not replication IDs: a pod restarted fenced
    keeps its offset but gets a new replication ID. So a pod left on another
    history of the source, one cut off while the source failed over, can't be

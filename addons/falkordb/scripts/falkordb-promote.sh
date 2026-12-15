@@ -26,8 +26,9 @@ test || __() {
 # Seconds this pod may take to catch up with a pod that is ahead of it.
 PROMOTE_CATCH_UP_TIMEOUT="${PROMOTE_CATCH_UP_TIMEOUT:-300}"
 PROMOTE_POLL_SECONDS="${PROMOTE_POLL_SECONDS:-2}"
-# Seconds the pod ahead keeps client writes paused past the catch-up timeout,
-# for the steps between the catch-up and the pod following the promoted one.
+# Seconds the pod ahead keeps client writes paused once this pod has caught
+# up, for the two commands that follow: this pod's REPLICAOF NO ONE and the pod
+# ahead's REPLICAOF to it. Each may take the 10 seconds promote_cli allows.
 PROMOTE_PAUSE_MARGIN="${PROMOTE_PAUSE_MARGIN:-60}"
 
 load_common_library() {
@@ -124,12 +125,14 @@ acl_allows() {
   $allowed
 }
 
-# promote_cli_ok <host> <args...>: runs a command that must answer OK.
+# promote_cli_ok <host> <args...>: runs a command that must answer OK. A pod
+# told to replicate from the master it already follows, as on a run after one
+# that succeeded, answers OK with a note.
 promote_cli_ok() {
   local host="$1" reply
   shift
   reply=$(promote_cli "$host" "$@" | tr -d '\r') || true
-  if [ "$reply" != "OK" ]; then
+  if [ "$reply" != "OK" ] && [ "$reply" != "OK Already connected to specified master" ]; then
     echo "Error: $host answered '$reply' to $1 $2." >&2
     return 1
   fi
@@ -207,6 +210,12 @@ resolve_primary_addr() {
 # that time, so it takes no write this pod would then drop. The pause does not
 # stop REPLICAOF or the replication stream, and runs out on its own if this
 # script dies before it lifts it.
+#
+# The pause is set for the catch-up and set again, for PROMOTE_PAUSE_MARGIN,
+# once this pod has caught up: a later CLIENT PAUSE moves the end, so however
+# long the catch-up took, the margin is whole when promote_target starts on
+# the two commands it covers. pause_deadline is when it runs out at the
+# earliest, counted from before the command was sent.
 catch_up() {
   local ahead="$1" ahead_offset="$2" deadline info link offset
   echo "pod $ahead is ahead of $target_fqdn (offset $ahead_offset against ${pod_offset[$target_fqdn]}); catching up from it first."
@@ -228,6 +237,8 @@ catch_up() {
     offset=$(info_field "$info" master_repl_offset)
     if [ "$link" = "up" ] && [ -n "$offset" ] && [ "$offset" -ge "$ahead_offset" ]; then
       echo "$target_fqdn caught up: offset $offset."
+      pause_deadline=$(( $(date +%s) + PROMOTE_PAUSE_MARGIN ))
+      promote_cli_ok "$ahead" CLIENT PAUSE "$(( PROMOTE_PAUSE_MARGIN * 1000 ))" WRITE || return 1
       return 0
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
@@ -339,6 +350,7 @@ promote() {
   declare -gA default_grants=()
   changed_masters=""
   paused_pods=""
+  pause_deadline=0
   priority_pods=""
   declare -gA prev_priority=()
   declare -gA sentinel_grants=()
@@ -399,16 +411,26 @@ roll_back() {
     promote_cli_ok "$fqdn" REPLICAOF ${prev:-fenced.invalid 6379} ||
       echo "Warning: couldn't point $fqdn back at ${prev:-fenced.invalid 6379}; run REPLICAOF ${prev:-fenced.invalid 6379} there." >&2
   done
-  # Last: by now the pod that ran as master for the catch-up is a replica
-  # again, and refuses writes on its own.
+  # Last: by now the pod that ran as master for the catch-up should be a
+  # replica again, and refuse writes on its own.
   unpause_pods
 }
 
-# Lifts the pause catch_up put on the pod ahead, once that pod replicates
-# again. A pause that can't be lifted runs out by itself.
+# Lifts the pause catch_up put on the pod ahead, but only from a pod that
+# says it is a replica again: one that still runs as master, because the
+# REPLICAOF that should have ended that failed, would take writes the moment
+# the pause is lifted, and the role probe gives a master the primary role. It
+# stays paused, and the operator is told to fence it before the pause runs
+# out. A pause that can't be lifted runs out by itself.
 unpause_pods() {
-  local fqdn
+  local fqdn info role
   for fqdn in $paused_pods; do
+    info=$(promote_cli "$fqdn" INFO replication 2>/dev/null) || info=""
+    role=$(info_field "$info" role)
+    if [ "$role" != slave ]; then
+      echo "Warning: $fqdn runs as ${role:-nothing it can say}, not as a replica, so its client writes stay paused, for up to $(( PROMOTE_CATCH_UP_TIMEOUT + PROMOTE_PAUSE_MARGIN ))s from when the catch-up started. Before then, run REPLICAOF fenced.invalid 6379 there, then CLIENT UNPAUSE, or it takes writes as a master." >&2
+      continue
+    fi
     promote_cli_ok "$fqdn" CLIENT UNPAUSE ||
       echo "Warning: couldn't lift the pause on $fqdn; its client writes stay paused until it runs out, or run CLIENT UNPAUSE there." >&2
   done
@@ -443,6 +465,8 @@ promote_target() {
     done
   fi
 
+  # The pod this one caught up from, which follows it before anything else.
+  local followed=""
   if [ "${pod_role[$target_fqdn]}" != "master" ]; then
     local ahead="" ahead_offset="${pod_offset[$target_fqdn]:-0}"
     for fqdn in "${!pod_role[@]}"; do
@@ -457,6 +481,18 @@ promote_target() {
     changed_masters="$changed_masters $target_fqdn"
     promote_cli_ok "$target_fqdn" REPLICAOF NO ONE || return 1
     echo "$target_fqdn runs as master."
+    if ! is_empty "$ahead"; then
+      # Straight away, while its pause holds: the priorities and the other
+      # pods can wait, a master that could take writes can't.
+      promote_cli_ok "$ahead" REPLICAOF "$primary_host" "$primary_port" || return 1
+      echo "$ahead replicates from $primary_host:$primary_port."
+      if [ "$(date +%s)" -ge "$pause_deadline" ]; then
+        echo "Error: the pause on $ahead may have run out before it followed $target_fqdn (more than ${PROMOTE_PAUSE_MARGIN}s after the catch-up), so it may have taken writes that are now lost. Run the promotion again; raise PROMOTE_PAUSE_MARGIN if the pods answer this slowly." >&2
+        return 1
+      fi
+      followed="$ahead"
+      unpause_pods
+    fi
   else
     echo "$target_fqdn already runs as master."
   fi
@@ -478,13 +514,12 @@ promote_target() {
       priority_pods="$priority_pods $fqdn"
       promote_cli_ok "$fqdn" CONFIG SET replica-priority 100 || return 1
     fi
-    if [ "$fqdn" != "$target_fqdn" ]; then
+    if [ "$fqdn" != "$target_fqdn" ] && [ "$fqdn" != "$followed" ]; then
       changed_masters="$changed_masters $fqdn"
       promote_cli_ok "$fqdn" REPLICAOF "$primary_host" "$primary_port" || return 1
       echo "$fqdn replicates from $primary_host:$primary_port."
     fi
   done
-  unpause_pods
 
   if ! is_empty "$SENTINEL_COMPONENT_NAME"; then
     register_promoted_pod || return 1

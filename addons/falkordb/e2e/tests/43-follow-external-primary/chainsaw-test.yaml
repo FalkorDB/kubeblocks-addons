@@ -491,13 +491,14 @@ spec:
                 fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
                 fdb_verify_keys "$NAMESPACE" "$pod" e2e-ahead 20 || exit 1
               done
-              # The pause the catch-up put on the pod ahead is lifted: a
-              # paused pod holds a write back; this one refuses it at once.
+              # The pause the catch-up put on the pod ahead is lifted. PUBLISH
+              # tells: a replica answers it at once, and a write pause holds
+              # it back, where a SET is refused as READONLY either way.
               reply="$(kubectl exec -n "$NAMESPACE" "$ahead" -c "$FDB_CONTAINER" -- \
-                sh -c 'REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 5 redis-cli SET e2e-paused x' | tr -d '\r')" || true
+                sh -c 'REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 5 redis-cli PUBLISH e2e-pause-probe x' | tr -d '\r')" || true
               case "$reply" in
-                READONLY*) fdb_log "$ahead refuses writes as a replica, unpaused" ;;
-                *) fdb_fail "$ahead answered a write with '$reply', expected READONLY at once"; exit 1 ;;
+                [0-9]*) fdb_log "$ahead answered PUBLISH at once: its writes are not paused" ;;
+                *) fdb_fail "$ahead answered PUBLISH with '$reply' within 5s, expected a number: its writes are still paused"; exit 1 ;;
               esac
 
               for sentinel in $(fdb_pods "$NAMESPACE" fdb-fol falkordb-sent); do
