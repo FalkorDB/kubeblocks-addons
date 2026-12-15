@@ -218,7 +218,7 @@ resolve_primary_addr() {
 # out at the earliest, counted from before its command was sent; the promotion
 # fails rather than go on past it.
 catch_up() {
-  local ahead="$1" ahead_offset="$2" deadline info link offset
+  local ahead="$1" ahead_offset="$2" deadline info link offset renewed_deadline
   echo "pod $ahead is ahead of $target_fqdn (offset $ahead_offset against ${pod_offset[$target_fqdn]}); catching up from it first."
   # Recorded before the command, so a pause that took effect behind a lost
   # reply is lifted too.
@@ -240,13 +240,17 @@ catch_up() {
     if [ "$link" = "up" ] && [ -n "$offset" ] && [ "$offset" -ge "$ahead_offset" ]; then
       echo "$target_fqdn caught up: offset $offset."
       # Setting the pause again only helps while the first one holds: with a
-      # margin shorter than a poll and a reply, it may have run out already.
+      # margin shorter than a poll and a reply, it may have run out already,
+      # or run out while the command that sets it again is on its way. So the
+      # first deadline is checked once that command has answered, and only
+      # then gives way to the new one, counted from before it was sent.
+      renewed_deadline=$(( $(date +%s) + PROMOTE_PAUSE_MARGIN ))
+      promote_cli_ok "$ahead" CLIENT PAUSE "$(( PROMOTE_PAUSE_MARGIN * 1000 ))" WRITE || return 1
       if [ "$(date +%s)" -ge "$pause_deadline" ]; then
         echo "Error: the pause on $ahead may have run out while $target_fqdn caught up, so it may have taken writes $target_fqdn doesn't hold. Run the promotion again; raise PROMOTE_PAUSE_MARGIN if the pods answer this slowly." >&2
         return 1
       fi
-      pause_deadline=$(( $(date +%s) + PROMOTE_PAUSE_MARGIN ))
-      promote_cli_ok "$ahead" CLIENT PAUSE "$(( PROMOTE_PAUSE_MARGIN * 1000 ))" WRITE || return 1
+      pause_deadline="$renewed_deadline"
       return 0
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
