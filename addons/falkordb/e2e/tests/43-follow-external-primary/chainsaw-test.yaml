@@ -434,8 +434,21 @@ spec:
                   | awk -F: '/^master_host:/ {print $2; exit}')" = fenced.invalid ]
               }
               holder_is() { [ "$(fdb_primary "$NAMESPACE" fdb-fol falkordb 2>/dev/null)" = "$1" ]; }
+              # The pods stopped at offsets of their own, the role holder's
+              # possibly the higher by far: write until this pod's passes it.
+              holder_offset="$(offset_of "$holder")"
               fdb_cli "$NAMESPACE" "$ahead" REPLICAOF NO ONE >/dev/null
-              fdb_write_keys "$NAMESPACE" "$ahead" e2e-ahead 20
+              ahead_keys=0
+              ahead_offset="$(offset_of "$ahead")"
+              while [ "$ahead_offset" -le "$holder_offset" ] || [ "$ahead_keys" -eq 0 ]; do
+                if [ "$ahead_keys" -ge 20000 ]; then
+                  fdb_fail "$ahead (offset $ahead_offset) is still not ahead of $holder (offset $holder_offset) after $ahead_keys keys"
+                  exit 1
+                fi
+                ahead_keys=$((ahead_keys + 500))
+                fdb_write_keys "$NAMESPACE" "$ahead" e2e-ahead "$ahead_keys"
+                ahead_offset="$(offset_of "$ahead")"
+              done
               fdb_cli "$NAMESPACE" "$ahead" REPLICAOF fenced.invalid 6379 >/dev/null
               fdb_retry "$ahead to be fenced again" fenced_again "$ahead" || exit 1
               ahead_offset="$(offset_of "$ahead")"
@@ -467,7 +480,7 @@ spec:
               primary=fdb-fol-falkordb-0
               fdb_assert_role "$NAMESPACE" "$primary" master
               # What only the pod ahead held came over before the promotion.
-              fdb_verify_keys "$NAMESPACE" "$primary" e2e-ahead 20 || exit 1
+              fdb_verify_keys "$NAMESPACE" "$primary" e2e-ahead "$ahead_keys" || exit 1
               fdb_retry "the primary role to stay on $primary" holder_is "$primary" || exit 1
 
               follows_primary() {
@@ -489,7 +502,7 @@ spec:
               for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
                 fdb_retry "the promoted writes on $pod" fdb_verify_keys "$NAMESPACE" "$pod" e2e-promoted 20 || exit 1
                 fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
-                fdb_verify_keys "$NAMESPACE" "$pod" e2e-ahead 20 || exit 1
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-ahead "$ahead_keys" || exit 1
               done
               # The pause the catch-up put on the pod ahead is lifted. PUBLISH
               # tells: a replica answers it at once, and a write pause holds

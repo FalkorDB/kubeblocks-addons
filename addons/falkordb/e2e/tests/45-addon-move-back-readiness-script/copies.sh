@@ -48,7 +48,9 @@ copy_servers_without_readiness_script() {
     jq --arg name "falkordb-scripts-$suffix" --arg namespace "$scripts_namespace" "$COPY_METADATA"'
       | .metadata.namespace = $namespace
       | del(.data["falkordb-readiness.sh"])' |
-    kubectl apply -f - || return 1
+    # Server-side: the scripts are larger than the annotation a client-side
+    # apply would copy them into.
+    kubectl apply --server-side --force-conflicts -f - || return 1
 
   kubectl get componentdefinition "$servers" -o json |
     jq --arg name "$(old_servers)" --arg scripts "falkordb-scripts-$suffix" \
