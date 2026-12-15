@@ -62,11 +62,18 @@ Describe "falkordb-promote.sh"
         echo OK
         ;;
       REPLICAOF*)
+        # What Redis answers for the master a replica already follows.
+        if [ "$(cat "$STATE/$host.role")" = slave ] && [ "$(cat "$STATE/$host.master")" = "$2 $3" ]; then
+          echo "OK Already connected to specified master"
+          return 0
+        fi
         echo slave > "$STATE/$host.role"
         echo "$2 $3" > "$STATE/$host.master"
         # A pod that replicates from another pod catches up with it, unless
-        # STALLED says it doesn't.
-        if [ -f "$STATE/$2.offset" ] && [ -z "${STALLED:-}" ]; then
+        # STALLED says it doesn't. Only a master serves the sync: a replica
+        # whose own link is down, as every fenced pod's is, answers
+        # -NOMASTERLINK and the link stays down.
+        if [ -f "$STATE/$2.offset" ] && [ "$(cat "$STATE/$2.role")" = master ] && [ -z "${STALLED:-}" ]; then
           cp "$STATE/$2.offset" "$STATE/$host.offset"
           echo up > "$STATE/$host.link"
         fi
@@ -287,6 +294,149 @@ Describe "falkordb-promote.sh"
     The result of function calls should match pattern "*$P0 REPLICAOF $P1 6379*$P0 REPLICAOF NO ONE*"
   End
 
+  It "runs the pod ahead as master, its writes paused, only while it catches up"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    PROMOTE_CATCH_UP_TIMEOUT=5
+    PROMOTE_PAUSE_MARGIN=60
+    When call promote
+    The status should be success
+    The stdout should include "$P1 runs as master, its client writes paused"
+    # paused for the catch-up, again for the margin once caught up, and the
+    # pod ahead follows before any priority or other pod is touched
+    The result of function calls should match pattern "*$P1 CLIENT PAUSE 65000 WRITE*$P1 REPLICAOF NO ONE*$P0 REPLICAOF $P1 6379*$P1 CLIENT PAUSE 60000 WRITE*$P0 REPLICAOF NO ONE*$P1 REPLICAOF $P0 6379*$P1 CLIENT UNPAUSE*CONFIG GET replica-priority*"
+    The result of function calls should not match pattern "*$P1 REPLICAOF $P0 6379*$P1 REPLICAOF $P0 6379*"
+    The contents of file "$STATE/$P0.role" should eq "master"
+    The contents of file "$STATE/$P1.role" should eq "slave"
+    The contents of file "$STATE/$P1.master" should eq "$P0 6379"
+    The contents of file "$STATE/$P1.offset" should eq "500"
+  End
+
+  It "fails when the pause may have run out before the pod ahead followed"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    PROMOTE_PAUSE_MARGIN=0
+    When call promote
+    The status should be failure
+    The stdout should include "caught up"
+    The stderr should include "the pause on $P1 may have run out"
+    The contents of file "$STATE/$P1.master" should eq "fenced.invalid 6379"
+    The contents of file "$STATE/$P0.master" should eq "fenced.invalid 6379"
+  End
+
+  It "fails when the first pause may have run out during the catch-up"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    PROMOTE_CATCH_UP_TIMEOUT=0
+    PROMOTE_PAUSE_MARGIN=0
+    When call promote
+    The status should be failure
+    The stdout should include "caught up"
+    The stderr should include "the pause on $P1 may have run out while $P0 caught up"
+    The result of function calls should not include "$P0 REPLICAOF NO ONE"
+    The contents of file "$STATE/$P1.master" should eq "fenced.invalid 6379"
+  End
+
+  It "leaves the pod ahead paused when the rollback can't make it a replica again"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    STALLED=1
+    PROMOTE_CATCH_UP_TIMEOUT=0
+    # The pod ahead refuses the rollback's REPLICAOF and stays a master.
+    promote_cli_ok() {
+      case "$*" in "$P1 REPLICAOF fenced.invalid 6379") echo "Error: $P1 answered '' to REPLICAOF fenced.invalid." >&2; return 1 ;; esac
+      local host="$1" reply
+      shift
+      reply=$(promote_cli "$host" "$@" | tr -d '\r') || true
+      [ "$reply" = "OK" ]
+    }
+    When call promote
+    The status should be failure
+    The stdout should include "ahead of"
+    The stderr should include "couldn't point $P1 back at fenced.invalid 6379"
+    The stderr should include "$P1 still runs as master, so its client writes stay paused"
+    The stderr should include "run REPLICAOF fenced.invalid 6379 there, then CLIENT UNPAUSE"
+    The contents of file "$STATE/$P1.role" should eq "master"
+    The result of function calls should not include "CLIENT UNPAUSE"
+  End
+
+  It "doesn't tell the operator to fence a pod that only failed to say its role"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    # The pod ahead follows the promoted pod, then doesn't answer INFO.
+    info_field() {
+      if [ "$2" = role ] && [ -f "$STATE/$P1.followed" ] && [[ "$1" == *"master_host:$P0"* ]]; then return 0; fi
+      printf '%s\n' "$1" | tr -d '\r' | awk -F: -v key="$2" '$1 == key { print $2; exit }'
+    }
+    touch "$STATE/$P1.followed"
+    When call promote
+    The status should be success
+    The stdout should include "$P1 replicates from $P0:6379"
+    The stderr should include "$P1 didn't say whether it runs as a replica"
+    The stderr should include "if its role is slave, CLIENT UNPAUSE is all it needs"
+    The stderr should include "REPLICAOF $P0 6379 first"
+    The stderr should not include "fenced.invalid"
+    The result of function calls should not include "$P1 CLIENT UNPAUSE"
+  End
+
+  It "lifts a pause an earlier run left on the pod it promotes"
+    # The earlier run left this pod, then the pod ahead, a paused master.
+    pod "$P0" master 600
+    pod "$P1" slave 600
+    pod "$P2" slave 600
+    When call promote
+    The status should be success
+    The stdout should include "$P0 already runs as master"
+    The result of function calls should include "$P0 CLIENT UNPAUSE"
+    The result of function calls should not include "$P1 CLIENT UNPAUSE"
+  End
+
+  It "takes a pod that already follows the promoted one as pointed at it"
+    pod "$P0" master 600
+    pod "$P1" slave 600
+    pod "$P2" slave 600
+    echo "$P0 6379" > "$STATE/$P1.master"
+    echo "$P0 6379" > "$STATE/$P2.master"
+    When call promote
+    The status should be success
+    The stdout should include "$P1 replicates from $P0:6379"
+  End
+
+  It "pauses and promotes no pod when none is ahead"
+    pod "$P0" slave 500
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    When call promote
+    The status should be success
+    The stdout should include "$P0 runs as master"
+    The result of function calls should not include "CLIENT PAUSE"
+    The result of function calls should not include "$P1 REPLICAOF NO ONE"
+  End
+
+  It "doesn't run the pod ahead as master when its writes can't be paused"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    promote_cli_ok() {
+      case "$*" in "$P1 CLIENT PAUSE"*) echo "Error: $P1 answered '' to CLIENT PAUSE." >&2; return 1 ;; esac
+      local host="$1" reply
+      shift
+      reply=$(promote_cli "$host" "$@" | tr -d '\r') || true
+      [ "$reply" = "OK" ]
+    }
+    When call promote
+    The status should be failure
+    The stdout should include "ahead of"
+    The stderr should include "The promotion failed"
+    The result of function calls should not include "REPLICAOF NO ONE"
+    The result of function calls should include "$P1 CLIENT UNPAUSE"
+  End
+
   It "fails, without promoting, when it can't catch up in time"
     pod "$P0" slave 400
     pod "$P1" slave 500
@@ -296,7 +446,12 @@ Describe "falkordb-promote.sh"
     When call promote
     The status should be failure
     The stderr should include "didn't catch up with $P1"
-    The result of function calls should not include "REPLICAOF NO ONE"
+    The result of function calls should not include "$P0 REPLICAOF NO ONE"
+    # the pod ahead is a fenced replica again, and takes writes as one
+    The contents of file "$STATE/$P1.role" should eq "slave"
+    The contents of file "$STATE/$P1.master" should eq "fenced.invalid 6379"
+    The contents of file "$STATE/$P0.master" should eq "fenced.invalid 6379"
+    The result of function calls should match pattern "*$P1 REPLICAOF fenced.invalid 6379*$P1 CLIENT UNPAUSE*"
   End
 
   It "refuses when another pod already runs as master"

@@ -25,7 +25,9 @@ spec:
     no writes, with nothing to follow. With the source fenced too, so its
     Sentinels forget the follower's pods, the falkordb-promote operation then
     makes the fenced cluster's role holder a writable primary that its own
-    Sentinels monitor, and taking REPLICATION_MODE away keeps it one.
+    Sentinels monitor, and taking REPLICATION_MODE away keeps it one. The
+    other pod is put ahead of the role holder first, so the promotion has to
+    catch up from a fenced pod, and what only that pod held must survive.
 
     Last, the source is deleted, the way a lost region would take it, and the
     follower without Sentinels is fenced and promoted with nothing left to
@@ -416,6 +418,49 @@ spec:
               }
               fdb_retry "the source's Sentinels to forget it" source_sentinels_forgot || exit 1
 
+              # Put the other pod ahead of the role holder, as a pod that
+              # received more of the source's stream before it was cut off
+              # is: it takes writes as a master for a moment, then is fenced
+              # again. The promotion has to bring them over before it promotes
+              # the role holder, from a pod that, fenced, serves no sync.
+              holder=fdb-fol-falkordb-0
+              ahead=fdb-fol-falkordb-1
+              offset_of() {
+                fdb_cli "$NAMESPACE" "$1" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_repl_offset:/ {print $2; exit}'
+              }
+              fenced_again() {
+                [ "$(fdb_cli "$NAMESPACE" "$1" INFO replication | tr -d '\r' \
+                  | awk -F: '/^master_host:/ {print $2; exit}')" = fenced.invalid ]
+              }
+              holder_is() { [ "$(fdb_primary "$NAMESPACE" fdb-fol falkordb 2>/dev/null)" = "$1" ]; }
+              # The pods stopped at offsets of their own, the role holder's
+              # possibly the higher by far: write until this pod's passes it.
+              holder_offset="$(offset_of "$holder")"
+              fdb_cli "$NAMESPACE" "$ahead" REPLICAOF NO ONE >/dev/null
+              ahead_keys=0
+              ahead_offset="$(offset_of "$ahead")"
+              while [ "$ahead_offset" -le "$holder_offset" ] || [ "$ahead_keys" -eq 0 ]; do
+                if [ "$ahead_keys" -ge 20000 ]; then
+                  fdb_fail "$ahead (offset $ahead_offset) is still not ahead of $holder (offset $holder_offset) after $ahead_keys keys"
+                  exit 1
+                fi
+                ahead_keys=$((ahead_keys + 500))
+                fdb_write_keys "$NAMESPACE" "$ahead" e2e-ahead "$ahead_keys"
+                ahead_offset="$(offset_of "$ahead")"
+              done
+              fdb_cli "$NAMESPACE" "$ahead" REPLICAOF fenced.invalid 6379 >/dev/null
+              fdb_retry "$ahead to be fenced again" fenced_again "$ahead" || exit 1
+              ahead_offset="$(offset_of "$ahead")"
+              holder_offset="$(offset_of "$holder")"
+              if [ "$ahead_offset" -le "$holder_offset" ]; then
+                fdb_fail "$ahead (offset $ahead_offset) is not ahead of $holder (offset $holder_offset)"
+                exit 1
+              fi
+              fdb_log "$ahead is ahead of $holder: offset $ahead_offset against $holder_offset"
+              # The role may have followed the pod that ran as master.
+              fdb_retry "the primary role to be on $holder" holder_is "$holder" || exit 1
+
               kubectl apply -n "$NAMESPACE" -f - <<'EOF'
               apiVersion: operations.kubeblocks.io/v1alpha1
               kind: OpsRequest
@@ -434,7 +479,8 @@ spec:
               # The role holder is promoted, and the role stays on it.
               primary=fdb-fol-falkordb-0
               fdb_assert_role "$NAMESPACE" "$primary" master
-              holder_is() { [ "$(fdb_primary "$NAMESPACE" fdb-fol falkordb 2>/dev/null)" = "$1" ]; }
+              # What only the pod ahead held came over before the promotion.
+              fdb_verify_keys "$NAMESPACE" "$primary" e2e-ahead "$ahead_keys" || exit 1
               fdb_retry "the primary role to stay on $primary" holder_is "$primary" || exit 1
 
               follows_primary() {
@@ -456,7 +502,17 @@ spec:
               for pod in $(fdb_pods "$NAMESPACE" fdb-fol falkordb); do
                 fdb_retry "the promoted writes on $pod" fdb_verify_keys "$NAMESPACE" "$pod" e2e-promoted 20 || exit 1
                 fdb_verify_keys "$NAMESPACE" "$pod" e2e-follow 50 || exit 1
+                fdb_verify_keys "$NAMESPACE" "$pod" e2e-ahead "$ahead_keys" || exit 1
               done
+              # The pause the catch-up put on the pod ahead is lifted. PUBLISH
+              # tells: a replica answers it at once, and a write pause holds
+              # it back, where a SET is refused as READONLY either way.
+              reply="$(kubectl exec -n "$NAMESPACE" "$ahead" -c "$FDB_CONTAINER" -- \
+                sh -c 'REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout 5 redis-cli PUBLISH e2e-pause-probe x' | tr -d '\r')" || true
+              case "$reply" in
+                [0-9]*) fdb_log "$ahead answered PUBLISH at once: its writes are not paused" ;;
+                *) fdb_fail "$ahead answered PUBLISH with '$reply' within 5s, expected a number: its writes are still paused"; exit 1 ;;
+              esac
 
               for sentinel in $(fdb_pods "$NAMESPACE" fdb-fol falkordb-sent); do
                 addr="$(fdb_sentinel_master_addr "$NAMESPACE" "$sentinel" fdb-fol-falkordb)" || exit 1
