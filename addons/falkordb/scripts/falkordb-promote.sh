@@ -214,14 +214,16 @@ resolve_primary_addr() {
 # The pause is set for the catch-up and set again, for PROMOTE_PAUSE_MARGIN,
 # once this pod has caught up: a later CLIENT PAUSE moves the end, so however
 # long the catch-up took, the margin is whole when promote_target starts on
-# the two commands it covers. pause_deadline is when it runs out at the
-# earliest, counted from before the command was sent.
+# the two commands it covers. pause_deadline is when the pause in force runs
+# out at the earliest, counted from before its command was sent; the promotion
+# fails rather than go on past it.
 catch_up() {
   local ahead="$1" ahead_offset="$2" deadline info link offset
   echo "pod $ahead is ahead of $target_fqdn (offset $ahead_offset against ${pod_offset[$target_fqdn]}); catching up from it first."
   # Recorded before the command, so a pause that took effect behind a lost
   # reply is lifted too.
   paused_pods="$paused_pods $ahead"
+  pause_deadline=$(( $(date +%s) + PROMOTE_CATCH_UP_TIMEOUT + PROMOTE_PAUSE_MARGIN ))
   promote_cli_ok "$ahead" CLIENT PAUSE "$(( (PROMOTE_CATCH_UP_TIMEOUT + PROMOTE_PAUSE_MARGIN) * 1000 ))" WRITE || return 1
   changed_masters="$changed_masters $ahead"
   promote_cli_ok "$ahead" REPLICAOF NO ONE || return 1
@@ -237,6 +239,12 @@ catch_up() {
     offset=$(info_field "$info" master_repl_offset)
     if [ "$link" = "up" ] && [ -n "$offset" ] && [ "$offset" -ge "$ahead_offset" ]; then
       echo "$target_fqdn caught up: offset $offset."
+      # Setting the pause again only helps while the first one holds: with a
+      # margin shorter than a poll and a reply, it may have run out already.
+      if [ "$(date +%s)" -ge "$pause_deadline" ]; then
+        echo "Error: the pause on $ahead may have run out while $target_fqdn caught up, so it may have taken writes $target_fqdn doesn't hold. Run the promotion again; raise PROMOTE_PAUSE_MARGIN if the pods answer this slowly." >&2
+        return 1
+      fi
       pause_deadline=$(( $(date +%s) + PROMOTE_PAUSE_MARGIN ))
       promote_cli_ok "$ahead" CLIENT PAUSE "$(( PROMOTE_PAUSE_MARGIN * 1000 ))" WRITE || return 1
       return 0

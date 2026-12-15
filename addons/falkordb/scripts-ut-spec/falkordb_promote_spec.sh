@@ -326,6 +326,20 @@ Describe "falkordb-promote.sh"
     The contents of file "$STATE/$P0.master" should eq "fenced.invalid 6379"
   End
 
+  It "fails when the first pause may have run out during the catch-up"
+    pod "$P0" slave 400
+    pod "$P1" slave 500
+    pod "$P2" slave 300
+    PROMOTE_CATCH_UP_TIMEOUT=0
+    PROMOTE_PAUSE_MARGIN=0
+    When call promote
+    The status should be failure
+    The stdout should include "caught up"
+    The stderr should include "the pause on $P1 may have run out while $P0 caught up"
+    The result of function calls should not include "$P0 REPLICAOF NO ONE"
+    The contents of file "$STATE/$P1.master" should eq "fenced.invalid 6379"
+  End
+
   It "leaves the pod ahead paused when the rollback can't make it a replica again"
     pod "$P0" slave 400
     pod "$P1" slave 500
