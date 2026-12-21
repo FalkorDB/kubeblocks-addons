@@ -121,7 +121,7 @@ dbctlImage:
   registry: docker.io
   repository: falkordb/kubeblocks-dbctl
   pullPolicy: IfNotPresent
-  tag: v1.2.1
+  tag: v1.2.4
 
 busyboxImage:
   ## Third-party image; see the note on `apeDtsImage.registry`.
@@ -136,7 +136,7 @@ metrics:
     ## Third-party image; see the note on `apeDtsImage.registry`.
     registry: docker.io
     repository: falkordb/redis_exporter
-    tag: v1.72.4
+    tag: v1.72.12
     pullPolicy: IfNotPresent
   service:
     port: 9121
