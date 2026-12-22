@@ -280,9 +280,19 @@ build_redis_sentinel_conf() {
   echo "build redis sentinel conf succeeded!"
 }
 
+# The server binary the image names: valkey-server on FalkorDB 6 images, which
+# set FALKORDB_SERVER=valkey, and redis-server on earlier ones.
+falkordb_server_binary() {
+  if [ "${FALKORDB_SERVER:-}" = "valkey" ] && command -v valkey-server >/dev/null 2>&1; then
+    echo "valkey-server"
+  else
+    echo "redis-server"
+  fi
+}
+
 start_redis_sentinel_server() {
   echo "Starting redis sentinel server..."
-  exec redis-server $redis_sentinel_real_conf --sentinel
+  exec "$(falkordb_server_binary)" $redis_sentinel_real_conf --sentinel
   echo "Start redis sentinel server succeeded!"
 }
 
