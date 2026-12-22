@@ -1,0 +1,184 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: addon-move-back-readiness-script
+spec:
+  description: >-
+    Move the servers of a replication cluster from the installed addon version
+    to one from before the readiness script existed, as a move back to addon
+    1.8.9 does.
+
+    Every pod of a component mounts the same scripts ConfigMap, and KubeBlocks
+    renders it from the target definition before it replaces the pods. The pod
+    not replaced yet keeps its readiness probe and loses the script it named.
+    A probe that fails on the missing file leaves that pod unready, KubeBlocks
+    does not replace a pod that is not ready, and the move never finishes: the
+    probe has to fall back to the ping script the older version probes with.
+
+    Without publishing an old chart, the installed servers' definition, their
+    scripts template and their ParamConfigRenderer are copied under another
+    addon version: the scripts without falkordb-readiness.sh, the readiness
+    probe back on falkordb-ping.sh. The copy's probe also starts late, so the
+    first pod replaced holds the rollout long enough for the scripts to reach
+    the pod still waiting, whatever the kubelet's sync period.
+  steps:
+    - name: create the cluster on the installed addon version
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              . ../42-addon-move-servers-first/move.sh
+
+              servers="$(installed falkordb-4)"
+              sentinels="$(installed falkordb-sent-4)"
+              [ -n "$servers" ] && [ -n "$sentinels" ] ||
+                { fdb_fail "the addon's definitions were not found: '$servers' '$sentinels'"; exit 1; }
+              echo "the addon installed $servers and $sentinels"
+
+              sed -e "s/SERVERS_DEFINITION/$servers/" \
+                -e "s/SENTINELS_DEFINITION/$sentinels/" cluster.yaml |
+                kubectl apply -n "$NAMESPACE" -f -
+        - assert:
+            file: assert-running.yaml
+      catch:
+        - events: {}
+        - describe:
+            apiVersion: apps.kubeblocks.io/v1
+            kind: Component
+            name: fdb-move-falkordb
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-move
+            tail: 100
+      cleanup:
+        # The cluster and the copies are script-created, so chainsaw does not
+        # track them. Delete the cluster that uses the copies first.
+        - script:
+            content: |
+              . ./copies.sh
+              kubectl delete cluster fdb-move -n "$NAMESPACE" \
+                --ignore-not-found --wait=true --timeout=5m
+              delete_copies
+
+    - name: seed data and copy the definition without the readiness script
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              . ../42-addon-move-servers-first/move.sh
+              . ./copies.sh
+
+              # The scenario only means something while the installed version
+              # probes with the readiness script, and its pods have it.
+              for pod in $(fdb_pods "$NAMESPACE" fdb-move falkordb); do
+                probe_command "$pod" | grep -q 'falkordb-readiness\.sh' ||
+                  { fdb_fail "$pod's readiness probe does not name falkordb-readiness.sh"; exit 1; }
+                kubectl exec -n "$NAMESPACE" "$pod" -c falkordb -- test -f /scripts/falkordb-readiness.sh ||
+                  { fdb_fail "$pod has no /scripts/falkordb-readiness.sh before the move"; exit 1; }
+              done
+
+              fdb_retry "the roles to settle" \
+                fdb_assert_role_counts "$NAMESPACE" fdb-move falkordb 1 1
+              primary="$(fdb_primary "$NAMESPACE" fdb-move falkordb)"
+              replica="$(fdb_pods_with_role "$NAMESPACE" fdb-move falkordb secondary)"
+              fdb_retry "the replication link on $replica" \
+                fdb_assert_replication_up "$NAMESPACE" "$replica"
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-move-back 50
+              fdb_retry "data to reach $replica" \
+                fdb_verify_keys "$NAMESPACE" "$replica" e2e-move-back 50
+
+              copy_servers_without_readiness_script "$(installed falkordb-4)"
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-move
+            tail: 200
+
+    - name: the pod not replaced yet stays ready without the script
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              . ../42-addon-move-servers-first/move.sh
+              . ./copies.sh
+
+              # KubeBlocks replaces the replica first; the primary waits for it
+              # on the installed version's pod spec.
+              waiting="$(fdb_primary "$NAMESPACE" fdb-move falkordb)"
+              uid="$(pod_uid "$waiting")"
+
+              move_component falkordb "$(old_servers)"
+
+              # The kubelet refreshes a ConfigMap volume on its own period; a
+              # change to the pod makes it sync that pod now.
+              kubectl annotate pod -n "$NAMESPACE" "$waiting" --overwrite \
+                "e2e.falkordb.com/sync=$(date +%s)" >/dev/null
+              fdb_retry "the scripts of $(old_servers) to reach $waiting" \
+                script_gone "$waiting"
+
+              # Longer than the probe takes to fail the pod: 5 failures, 5s
+              # apart on the servers.
+              sleep 45
+              [ "$(pod_uid "$waiting")" = "$uid" ] ||
+                { fdb_fail "$waiting was replaced before its readiness could be checked: the copy's probe delay is too short"; exit 1; }
+              script_gone "$waiting" ||
+                { fdb_fail "$waiting has the readiness script again"; exit 1; }
+              pod_ready "$waiting" || {
+                kubectl get events -n "$NAMESPACE" --field-selector "involvedObject.name=$waiting,reason=Unhealthy" >&2
+                fdb_fail "$waiting went unready once the scripts of $(old_servers) reached it"
+                exit 1
+              }
+              echo "$waiting is ready on the ping script, without /scripts/falkordb-readiness.sh"
+      catch:
+        - events: {}
+        - describe:
+            apiVersion: workloads.kubeblocks.io/v1
+            kind: InstanceSet
+            name: fdb-move-falkordb
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-move
+            tail: 200
+
+    - name: the move finishes and keeps the data
+      try:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              . ../42-addon-move-servers-first/move.sh
+              . ./copies.sh
+
+              # two pods, each held by the copy's late probe
+              FDB_RETRIES=180
+              fdb_retry "the servers to roll out onto $(old_servers)" \
+                component_rolled_out falkordb 2 "$(old_servers)"
+              fdb_retry "the cluster to settle" cluster_settled
+
+              for pod in $(fdb_pods "$NAMESPACE" fdb-move falkordb); do
+                probe_command "$pod" | grep -q 'falkordb-ping\.sh' ||
+                  { fdb_fail "$pod was not replaced: its readiness probe is not the copy's"; exit 1; }
+              done
+
+              fdb_retry "the roles to settle after the move" \
+                fdb_assert_role_counts "$NAMESPACE" fdb-move falkordb 1 1
+              primary="$(fdb_primary "$NAMESPACE" fdb-move falkordb)"
+              replica="$(fdb_pods_with_role "$NAMESPACE" fdb-move falkordb secondary)"
+              fdb_verify_keys "$NAMESPACE" "$primary" e2e-move-back 50
+              fdb_retry "the replica to link up again" \
+                fdb_assert_replication_up "$NAMESPACE" "$replica"
+              fdb_write_keys "$NAMESPACE" "$primary" e2e-move-back-after 20
+              fdb_retry "new writes to replicate" \
+                fdb_verify_keys "$NAMESPACE" "$replica" e2e-move-back-after 20
+        - assert:
+            file: assert-running.yaml
+      catch:
+        - events: {}
+        - describe:
+            apiVersion: apps.kubeblocks.io/v1
+            kind: Component
+            name: fdb-move-falkordb
+        - describe:
+            apiVersion: workloads.kubeblocks.io/v1
+            kind: InstanceSet
+            name: fdb-move-falkordb
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-move
+            tail: 200

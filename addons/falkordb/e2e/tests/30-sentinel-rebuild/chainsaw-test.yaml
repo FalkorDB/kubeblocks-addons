@@ -92,12 +92,14 @@ spec:
 
               smallest="$(fdb_pods "$NAMESPACE" fdb-rsent falkordb | head -1)"
               primary="$(fdb_primary "$NAMESPACE" fdb-rsent falkordb)"
+              # Before the early exit: the rebuild step checks that the rebuilt
+              # sentinel takes this runtime failover-timeout from its peers.
+              fdb_sentinel_relax_failover_cooldown "$NAMESPACE" fdb-rsent falkordb-sent fdb-rsent-falkordb
               if [ "$primary" != "$smallest" ]; then
                 fdb_log "$primary is already the primary and not the smallest pod $smallest"
                 exit 0
               fi
 
-              fdb_sentinel_relax_failover_cooldown "$NAMESPACE" fdb-rsent falkordb-sent fdb-rsent-falkordb
               fdb_kill_pod "$NAMESPACE" "$primary"
               fdb_retry "a pod other than $smallest to be promoted" sh -c '
                 . "$E2E_LIB_DIR/falkordb.sh"
@@ -245,6 +247,15 @@ spec:
                 exit 1
               fi
               fdb_log "$target monitors $got, like $peer"
+
+              # It has the settings its peers have, not the ones the database was
+              # created with: the failover above set failover-timeout to 20 s at
+              # runtime, where the default is 60 s.
+              for field in quorum down-after-milliseconds failover-timeout parallel-syncs; do
+                want="$(fdb_sentinel_setting "$NAMESPACE" "$peer" fdb-rsent-falkordb "$field")"
+                fdb_assert_sentinel_setting "$NAMESPACE" "$target" fdb-rsent-falkordb "$field" "$want"
+              done
+              fdb_assert_sentinel_setting "$NAMESPACE" "$target" fdb-rsent-falkordb failover-timeout 20000
 
               # The account came back, and with its password rather than as an
               # empty shell.

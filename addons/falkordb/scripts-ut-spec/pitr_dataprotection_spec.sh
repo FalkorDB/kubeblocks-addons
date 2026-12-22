@@ -363,6 +363,14 @@ EOF
     (cd "$work_dir/archive" && tar -cf "$STUB_REMOTE/1000.1.tar.zst" .)
   }
 
+  # Mostly one big file, so that half of it stops inside a member: tar pads a
+  # small archive with zeros, and its first half would hold every member.
+  prepare_big_remote_archive() {
+    write_backup_tree "$work_dir/archive"
+    head -c 65536 /dev/zero | tr '\0' 'x' > "$work_dir/archive/appendonlydir/big.rdb"
+    (cd "$work_dir/archive" && tar -cf "$STUB_REMOTE/1000.1.tar.zst" .)
+  }
+
   # pitr-backup.sh names the tar members without a ./ prefix
   prepare_remote_archive_as_backed_up() {
     write_backup_tree "$work_dir/archive"
@@ -375,6 +383,22 @@ EOF
 
   restored_incr() {
     cat "$DATA_DIR/appendonlydir/appendonly.aof.1.incr.aof"
+  }
+
+  # A restore pod killed after the restore finished, or part way through it, is
+  # retried by its Job: the retry runs the same script on the same volume.
+  restore_once() {
+    run_restore >/dev/null 2>&1 || true
+    : > "$STUB_DATASAFED_LOG"
+  }
+
+  restore_cluster_users_once() {
+    run_restore_cluster_users >/dev/null 2>&1 || true
+    : > "$STUB_DATASAFED_LOG"
+  }
+
+  datasafed_pulls() {
+    grep -c '^pull ' "$STUB_DATASAFED_LOG" || true
   }
 
   archived_files() {
@@ -777,6 +801,89 @@ file appendonly.aof.1.base.rdb seq 1 type b"
       The output should not include "Restore complete."
       The path "$DATA_DIR/.kb-data-protection" should be exist
     End
+
+    It "records which restore it finished"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      When run run_restore
+      The status should be success
+      The output should include "Restore complete."
+      The contents of file "$DATA_DIR/.kb-data-protection-done" should equal "fdb-aof restore-at-1500"
+      The path "$DATA_DIR/.kb-data-protection-done.tmp" should not be exist
+    End
+
+    It "succeeds without restoring again when retried after it finished"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_once
+      When run run_restore
+      The status should be success
+      The output should include "fdb-aof restore-at-1500 is already restored to $DATA_DIR"
+      The output should not include "is not empty"
+      The result of function datasafed_pulls should equal 0
+      The result of function restored_incr should equal "#TS:1100
+SET a 1"
+    End
+
+    It "does not record a restore cut short part way through the archive"
+      prepare_big_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      export STUB_RANGE_PULLS="$work_dir/range-pulls"
+      echo "/1000.1.tar.zst partial" > "$STUB_RANGE_PULLS"
+      When run run_restore
+      The status should be failure
+      The output should include "ERROR: Failed to pull or extract 1000.1.tar.zst"
+      The path "$DATA_DIR/.kb-data-protection-done" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
+    End
+
+    It "restores again when retried after it was cut short part way through"
+      prepare_big_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      export STUB_RANGE_PULLS="$work_dir/range-pulls"
+      echo "/1000.1.tar.zst partial" > "$STUB_RANGE_PULLS"
+      restore_once
+      When run run_restore
+      The status should be success
+      The output should include "Restore complete."
+      The contents of file "$DATA_DIR/.kb-data-protection-done" should equal "fdb-aof restore-at-1500"
+      The path "$DATA_DIR/.kb-data-protection" should not be exist
+    End
+
+    It "removes the placeholder when killed after it recorded the restore"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_once
+      touch "$DATA_DIR/.kb-data-protection"
+      When run run_restore
+      The status should be success
+      The output should include "fdb-aof restore-at-1500 is already restored to $DATA_DIR"
+      The path "$DATA_DIR/.kb-data-protection" should not be exist
+      The result of function datasafed_pulls should equal 0
+    End
+
+    It "keeps the placeholder when it cannot record the restore"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      mkdir -p "$DATA_DIR/.kb-data-protection-done.tmp"
+      When run run_restore
+      The status should be failure
+      The output should include "ERROR: Failed to record the restore in $DATA_DIR/.kb-data-protection-done"
+      The output should not include "Restore complete."
+      The path "$DATA_DIR/.kb-data-protection-done" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
+    End
+
+    It "refuses a data directory restored to another restore time"
+      prepare_remote_archive
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_once
+      export DP_RESTORE_TIME=restore-at-1200
+      When run run_restore
+      The status should be failure
+      The output should include "ERROR: $DATA_DIR holds a restore of fdb-aof restore-at-1500, not fdb-aof restore-at-1200"
+      The result of function datasafed_pulls should equal 0
+    End
   End
 
   Describe "pitr-backup.sh in a sharded cluster"
@@ -1075,6 +1182,30 @@ file appendonly.aof.1.base.rdb seq 1 type b"
       The status should be failure
       The output should include "ERROR: No backup found for the given restore time: restore-at-500"
       The path "$DATA_DIR/users.acl" should not be exist
+    End
+
+    It "succeeds without restoring again when retried after it finished"
+      prepare_remote_archive_as_backed_up
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_cluster_users_once
+      When run run_restore_cluster_users
+      The status should be success
+      The output should include "fdb-aof restore-at-1500 is already restored to $DATA_DIR"
+      The output should not include "is not empty"
+      The result of function datasafed_pulls should equal 0
+      The contents of file "$DATA_DIR/.kb-data-protection-done" should equal "fdb-aof restore-at-1500"
+    End
+
+    It "refuses another restore time even with its placeholder left behind"
+      prepare_remote_archive_as_backed_up
+      export DP_BACKUP_NAME=fdb-aof DP_RESTORE_TIME=restore-at-1500
+      restore_cluster_users_once
+      touch "$DATA_DIR/.kb-data-protection"
+      export DP_RESTORE_TIME=restore-at-1200
+      When run run_restore_cluster_users
+      The status should be failure
+      The output should include "ERROR: $DATA_DIR holds a restore of fdb-aof restore-at-1500, not fdb-aof restore-at-1200"
+      The result of function datasafed_pulls should equal 0
     End
   End
 

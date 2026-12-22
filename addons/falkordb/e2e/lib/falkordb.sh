@@ -219,6 +219,33 @@ fdb_sentinel_master_addr() {
   echo "$addr"
 }
 
+# fdb_sentinel_setting <namespace> <pod> <master> <field>
+# Prints one field of SENTINEL master <master> (quorum, down-after-milliseconds,
+# ...), and fails when the sentinel has no numeric value for it.
+fdb_sentinel_setting() {
+  local namespace="$1" pod="$2" master="$3" field="$4" reply value
+  reply="$(fdb_sentinel_cli "$namespace" "$pod" SENTINEL master "$master" 2>&1 | tr -d '\r')"
+  value="$(echo "$reply" | sed -n "/^${field}\$/{n;p;q;}")"
+  case "$value" in
+    '' | *[!0-9]*)
+      fdb_fail "$pod has no $field for $master: ${reply:-<empty reply>}"
+      return 1
+      ;;
+  esac
+  echo "$value"
+}
+
+# fdb_assert_sentinel_setting <namespace> <pod> <master> <field> <expected>
+fdb_assert_sentinel_setting() {
+  local namespace="$1" pod="$2" master="$3" field="$4" expected="$5" got
+  got="$(fdb_sentinel_setting "$namespace" "$pod" "$master" "$field")" || return 1
+  if [ "$got" != "$expected" ]; then
+    fdb_fail "$pod has $field $got for $master, expected $expected"
+    return 1
+  fi
+  fdb_log "$pod has $field $got for $master"
+}
+
 # fdb_assert_sentinel_user <namespace> <pod> <user> <password>
 # Fails unless the sentinel knows the user and accepts its password. Listing the
 # user alone would also pass for one whose password was lost.
@@ -896,11 +923,23 @@ fdb_wait_ops_phase() {
 # actions as Jobs, and the logs are the only record of what each one did.
 # Diagnostics only: it keeps going past a Job whose logs cannot be read.
 fdb_custom_ops_logs() {
-  local namespace="$1" job
+  local namespace="$1" job ops pod
   for job in $(kubectl get jobs -n "$namespace" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
     echo "=== $job ==="
     kubectl logs -n "$namespace" "job/$job" --all-containers --tail=200 2>&1 || true
+  done
+  # An action whose workload type is Pod runs in a bare Pod named after its
+  # OpsRequest, not in a Job: KubeBlocks puts a hash before the name, but match
+  # it at the start too.
+  for ops in $(kubectl get opsrequest -n "$namespace" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
+    for pod in $(kubectl get pods -n "$namespace" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' |
+      awk -v ops="$ops" 'index($0, ops "-") == 1 || index($0, "-" ops "-") > 0'); do
+      echo "=== pod/$pod ==="
+      kubectl logs -n "$namespace" "pod/$pod" --all-containers --tail=200 2>&1 || true
+    done
   done
 }
 
@@ -942,6 +981,16 @@ fdb_sharding_pods() {
   kubectl get pods -n "$namespace" \
     -l "app.kubernetes.io/instance=$cluster,apps.kubeblocks.io/sharding-name=$sharding,workloads.kubeblocks.io/managed-by=InstanceSet" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort
+}
+
+# fdb_shard_components <namespace> <cluster> <sharding name>
+# Prints the component name of every shard of the sharding, one per line: the
+# name fdb_pods and fdb_pods_with_role take to select one shard's pods.
+fdb_shard_components() {
+  local namespace="$1" cluster="$2" sharding="$3"
+  kubectl get pods -n "$namespace" \
+    -l "app.kubernetes.io/instance=$cluster,apps.kubeblocks.io/sharding-name=$sharding,workloads.kubeblocks.io/managed-by=InstanceSet" \
+    -o jsonpath='{range .items[*]}{.metadata.labels.apps\.kubeblocks\.io/component-name}{"\n"}{end}' | sort -u
 }
 
 # fdb_any_sharding_pod <namespace> <cluster> <sharding name>

@@ -100,6 +100,20 @@ get_all_shards_master() {
   done
 }
 
+# The longest a failover request is held back, in milliseconds.
+SWITCHOVER_STAGGER_MAX_MS=${SWITCHOVER_STAGGER_MAX_MS:-3000}
+
+# prints a random delay below SWITCHOVER_STAGGER_MAX_MS, in seconds
+switchover_stagger_seconds() {
+  local max="$SWITCHOVER_STAGGER_MAX_MS" ms
+  if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "$max" -le 0 ]; then
+    echo "0"
+    return
+  fi
+  ms=$(( (RANDOM * 32768 + RANDOM) % max ))
+  printf '%d.%03d\n' $((ms / 1000)) $((ms % 1000))
+}
+
 do_switchover() {
   candidate_pod=$1
   candidate_pod_fqdn=$2
@@ -149,6 +163,14 @@ do_switchover() {
       return 1
     fi
   done
+
+  # Held back for a random moment: a rolling update that goes through the
+  # shards in parallel calls this for several of them at once, replicas asked
+  # at the same moment hold their elections for the same epoch, and the one
+  # that loses may not hold another for four node timeouts.
+  switchover_stagger=$(switchover_stagger_seconds)
+  echo "holding the switchover back for ${switchover_stagger}s"
+  sleep_when_ut_mode_false "$switchover_stagger"
 
   # do switchover
   echo "Starting switchover to $candidate_pod"

@@ -1,0 +1,296 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rolling-restart-syncing-replica
+spec:
+  description: >-
+    Restart every shard with a Restart OpsRequest while the full sync a restarted
+    pod needs is made to take about a minute. KubeBlocks restarts the second pod
+    of a shard once the first is Ready again, so readiness is what keeps a shard
+    from losing both copies of its data: the pod restarted first must stay not
+    Ready while it syncs, the other pod must stay up until the first has caught
+    up, and nothing written before or during the sync may be lost. When the other
+    pod does stop, its preStop hands the slots to the one that caught up: that
+    is best effort, so it is required of at least one shard and reported for
+    the rest.
+  steps:
+    - name: create the sharded cluster
+      try:
+        - apply:
+            file: cluster.yaml
+        - assert:
+            file: assert-running.yaml
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-shsync
+            tail: 200
+
+    - name: the cluster holds data, and a full sync is made slow
+      try:
+        - script:
+            env:
+              - name: FDB_CONTAINER
+                value: falkordb-cluster
+              - name: FDB_CLI_FLAGS
+                value: "-c"
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              state="$(fdb_state_dir)"
+
+              fdb_assert_shard_count "$NAMESPACE" fdb-shsync shard 3
+              entry="$(fdb_any_sharding_pod "$NAMESPACE" fdb-shsync shard)"
+              fdb_retry "all 16384 slots to be covered" \
+                fdb_assert_slots_covered "$NAMESPACE" "$entry"
+              fdb_retry "every shard to own its slots" \
+                fdb_assert_shards_own_slots "$NAMESPACE" "$entry" 3
+              fdb_write_keys "$NAMESPACE" "$entry" e2e-shsync 1500
+              fdb_verify_keys "$NAMESPACE" "$entry" e2e-shsync 1500
+
+              fdb_shard_components "$NAMESPACE" fdb-shsync shard > "$state/shards"
+              for comp in $(cat "$state/shards"); do
+                fdb_retry "the roles of $comp to settle" \
+                  fdb_assert_role_counts "$NAMESPACE" fdb-shsync "$comp" 1 1
+                replica="$(fdb_pods_with_role "$NAMESPACE" fdb-shsync "$comp" secondary)"
+                fdb_retry "the replication link on $replica" \
+                  fdb_assert_replication_up "$NAMESPACE" "$replica"
+                fdb_pods "$NAMESPACE" fdb-shsync "$comp" > "$state/$comp.pods"
+                for pod in $(cat "$state/$comp.pods"); do
+                  kubectl get pod -n "$NAMESPACE" "$pod" -o jsonpath='{.metadata.uid}' > "$state/$pod.uid"
+                  # A restarted pod loads its AOF, which carries no replication
+                  # id, so it asks for a full sync. The delay is per key the
+                  # child writes: a shard holds about 500 of the keys, so the
+                  # sync takes about a minute. It is set on both pods because
+                  # either may be the one serving the sync, and with no save
+                  # points the only child a server forks is the sync's.
+                  fdb_cli "$NAMESPACE" "$pod" CONFIG SET save "" >/dev/null
+                  reply="$(fdb_cli "$NAMESPACE" "$pod" CONFIG SET rdb-key-save-delay 120000 | tr -d '\r')"
+                  [ "$reply" = OK ] || {
+                    echo "$pod refused rdb-key-save-delay ($reply), so the sync cannot be slowed" >&2; exit 1; }
+                done
+              done
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-shsync
+            tail: 200
+
+    - name: no shard loses its second pod while the first is syncing
+      try:
+        - apply:
+            file: restart.yaml
+        - script:
+            env:
+              - name: FDB_CONTAINER
+                value: falkordb-cluster
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              state="$(fdb_state_dir)"
+
+              # prints uid|deletionTimestamp|Ready, or nothing for a pod that is not there
+              pod_state() {
+                kubectl get pod -n "$NAMESPACE" "$1" \
+                  -o jsonpath='{.metadata.uid}|{.metadata.deletionTimestamp}|{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true
+              }
+              # a pod is back once it is a new pod that is not being deleted
+              pod_is_back() {
+                s="$(pod_state "$1")"; uid="${s%%|*}"; rest="${s#*|}"
+                [ -n "$uid" ] && [ "$uid" != "$(cat "$state/$1.uid")" ] && [ -z "${rest%%|*}" ]
+              }
+              # a pod is untouched while it is the pod the test started with
+              pod_is_untouched() {
+                s="$(pod_state "$1")"; uid="${s%%|*}"; rest="${s#*|}"
+                [ "$uid" = "$(cat "$state/$1.uid")" ] && [ -z "${rest%%|*}" ]
+              }
+              pod_is_ready() {
+                s="$(pod_state "$1")"
+                [ "${s##*|}" = True ]
+              }
+              info_field() {
+                fdb_cli "$NAMESPACE" "$1" INFO "$2" 2>/dev/null | tr -d '\r' |
+                  awk -F: -v field="$3" '$1 == field {print $2; exit}' || true
+              }
+              violation() {
+                fdb_log "VIOLATION: $*"
+                echo "$*" >> "$state/violations"
+              }
+
+              check_shard() {
+                comp="$1"
+                # shellcheck disable=SC2046
+                set -- $(cat "$state/$comp.pods")
+                if [ ! -f "$state/$comp.first" ]; then
+                  for pod in "$1" "$2"; do
+                    pod_is_untouched "$pod" && continue
+                    if [ -f "$state/$comp.first" ]; then
+                      violation "$comp: both pods were taken down together"
+                    else
+                      echo "$pod" > "$state/$comp.first"
+                      fdb_log "$comp: $pod is restarted first"
+                    fi
+                  done
+                  [ -f "$state/$comp.first" ] || return 0
+                fi
+                first="$(cat "$state/$comp.first")"
+                other="$1"
+                [ "$other" != "$first" ] || other="$2"
+                [ ! -f "$state/$comp.caught-up" ] || return 0
+
+                ready_while_syncing=false
+                if pod_is_back "$first"; then
+                  # Ready is read before the link: a pod that is Ready passed a
+                  # probe earlier, so a link found down afterwards was down, or
+                  # went down, while the pod counted as Ready.
+                  ready=false
+                  ! pod_is_ready "$first" || ready=true
+                  role="$(info_field "$first" replication role)"
+                  link="$(info_field "$first" replication master_link_status)"
+                  if [ "$ready" = true ] && [ "$role" = master ]; then
+                    # it kept or took the slots and has nothing to catch up
+                    # with, so this shard never had a pod syncing
+                    touch "$state/$comp.caught-up"
+                    fdb_log "$comp: $first is back as the primary"
+                  elif [ "$ready" = true ] && [ "$link" = up ]; then
+                    touch "$state/$comp.caught-up"
+                    fdb_log "$comp: $first is Ready with its link up"
+                  elif [ "$ready" = true ] && [ "$link" = down ]; then
+                    ready_while_syncing=true
+                  elif [ "$role" = slave ] && [ "$link" = down ]; then
+                    if [ ! -f "$state/$comp.saw-syncing" ]; then
+                      touch "$state/$comp.saw-syncing"
+                      fdb_log "$comp: $first is syncing and not Ready"
+                      # A write the syncing pod can only get from the pod that
+                      # is still up: it goes to a key of a slot that pod serves.
+                      key="$(fdb_cli "$NAMESPACE" "$other" RANDOMKEY | tr -d '\r')"
+                      reply="$(fdb_cli "$NAMESPACE" "$other" SET "{$key}:late" late | tr -d '\r')"
+                      if [ "$reply" = OK ]; then
+                        echo "{$key}:late" > "$state/$comp.late"
+                      else
+                        violation "$comp: $other did not take a write while $first was syncing: $reply"
+                      fi
+                    fi
+                  fi
+                  # The child that serves the sync keeps the delay it was
+                  # forked with, so the server can drop it: its own shutdown
+                  # must not be slowed.
+                  if [ ! -f "$state/$comp.delay-dropped" ] &&
+                    [ "$(info_field "$other" persistence rdb_bgsave_in_progress)" = 1 ]; then
+                    fdb_cli "$NAMESPACE" "$other" CONFIG SET rdb-key-save-delay 0 >/dev/null
+                    touch "$state/$comp.delay-dropped"
+                    fdb_log "$comp: $other is sending the sync"
+                  fi
+                fi
+                [ ! -f "$state/$comp.caught-up" ] || return 0
+
+                if ! pod_is_untouched "$other"; then
+                  if [ ! -f "$state/$comp.early" ]; then
+                    touch "$state/$comp.early"
+                    violation "$comp: $other was taken down before $first had caught up"
+                  fi
+                elif [ "$ready_while_syncing" = true ]; then
+                  violation "$comp: $first is Ready while its link to $other is down"
+                fi
+              }
+
+              deadline=$(( $(date +%s) + 900 ))
+              while :; do
+                for comp in $(cat "$state/shards"); do
+                  check_shard "$comp"
+                done
+                phase="$(kubectl get opsrequest -n "$NAMESPACE" fdb-shsync-restart -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+                case "$phase" in
+                  Succeed|Failed|Cancelled|Aborted) fdb_log "the restart ended as $phase"; break ;;
+                esac
+                [ "$(date +%s)" -lt "$deadline" ] || { echo "the restart did not end within 15 minutes" >&2; exit 1; }
+                sleep 2
+              done
+
+              failed=0
+              for comp in $(cat "$state/shards"); do
+                [ -f "$state/$comp.saw-syncing" ] || {
+                  echo "$comp: no pod was seen syncing, so this test proves nothing" >&2; failed=1; }
+                [ -f "$state/$comp.caught-up" ] || {
+                  echo "$comp: the pod restarted first was never seen Ready and caught up" >&2; failed=1; }
+              done
+              if [ -s "$state/violations" ]; then
+                sed 's/^/[e2e][FAIL] /' "$state/violations" >&2
+                failed=1
+              fi
+              exit $failed
+        - assert:
+            file: assert-restart-succeeded.yaml
+        - assert:
+            file: assert-running.yaml
+      catch:
+        - events: {}
+        - describe:
+            apiVersion: operations.kubeblocks.io/v1alpha1
+            kind: OpsRequest
+            name: fdb-shsync-restart
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-shsync
+            tail: 300
+
+    - name: every pod restarted, the slots were handed over and nothing is lost
+      try:
+        - script:
+            env:
+              - name: FDB_CONTAINER
+                value: falkordb-cluster
+              - name: FDB_CLI_FLAGS
+                value: "-c"
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              state="$(fdb_state_dir)"
+
+              entry="$(fdb_any_sharding_pod "$NAMESPACE" fdb-shsync shard)"
+              fdb_retry "all 16384 slots to be covered" \
+                fdb_assert_slots_covered "$NAMESPACE" "$entry"
+              fdb_retry "every shard to own its slots" \
+                fdb_assert_shards_own_slots "$NAMESPACE" "$entry" 3
+              handed_over=0
+              for comp in $(cat "$state/shards"); do
+                first="$(cat "$state/$comp.first")"
+                fdb_retry "the roles of $comp to settle" \
+                  fdb_assert_role_counts "$NAMESPACE" fdb-shsync "$comp" 1 1
+                for pod in $(cat "$state/$comp.pods"); do
+                  uid="$(kubectl get pod -n "$NAMESPACE" "$pod" -o jsonpath='{.metadata.uid}')"
+                  [ "$uid" != "$(cat "$state/$pod.uid")" ] || {
+                    echo "$pod was not restarted, so this test proves nothing" >&2; exit 1; }
+                  [ "$pod" = "$first" ] || fdb_retry "the replication link on the replica of $comp" \
+                    fdb_assert_replication_up "$NAMESPACE" \
+                    "$(fdb_pods_with_role "$NAMESPACE" fdb-shsync "$comp" secondary)"
+                done
+                # The pod restarted second was serving the slots when it was
+                # stopped. Its preStop hands them to the pod that had caught
+                # up, so that one ends up the primary; had the hand-over not
+                # happened, the second pod would have come back with them.
+                # The hand-over is best effort, it gives up rather than hold a
+                # pod past its grace period, and an election that does not get
+                # its votes at once is not tried again in time: so a shard that
+                # missed it is reported, and only none handing over fails.
+                if [ "$(fdb_server_role "$NAMESPACE" "$first")" = master ]; then
+                  handed_over=$((handed_over + 1))
+                  fdb_log "$comp: the slots were handed over to $first"
+                else
+                  fdb_log "WARNING: $comp was not handed over, its primary came back with the slots"
+                fi
+                late="$(cat "$state/$comp.late")"
+                value="$(fdb_cli "$NAMESPACE" "$entry" GET "$late" | tr -d '\r')"
+                [ "$value" = late ] || {
+                  echo "$comp lost $late, written while its restarted pod was syncing: [$value]" >&2; exit 1; }
+                fdb_log "$comp still has $late"
+              done
+              [ "$handed_over" -gt 0 ] || {
+                echo "no shard handed its slots over before its primary stopped" >&2; exit 1; }
+              fdb_verify_keys "$NAMESPACE" "$entry" e2e-shsync 1500
+      catch:
+        - events: {}
+        - podLogs:
+            selector: app.kubernetes.io/instance=fdb-shsync
+            tail: 300
+      finally:
+        - script:
+            content: |
+              . "$E2E_LIB_DIR/falkordb.sh"
+              fdb_clean_state_dir

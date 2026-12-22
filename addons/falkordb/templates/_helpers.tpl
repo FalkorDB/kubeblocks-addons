@@ -232,10 +232,38 @@ Generate scripts configmap
 falkordb-account.sh: |-
 {{- $.Files.Get "scripts/falkordb-account.sh" | nindent 2 }}
 {{- end }}
+{{- if $.Files.Get "scripts/falkordb-readiness.sh" }}
+falkordb-readiness.sh: |-
+{{- $.Files.Get "scripts/falkordb-readiness.sh" | nindent 2 }}
+{{- end }}
 {{- if $.Files.Get "scripts/reload-parameter.sh" }}
 reload-parameter.sh: |-
 {{- $.Files.Get "scripts/reload-parameter.sh" | nindent 2 }}
 {{- end }}
+{{- end }}
+
+{{/*
+The command of the servers' readiness probe.
+
+Every pod of a component mounts the same scripts ConfigMap, and KubeBlocks
+renders it from the definition a component is moving to before it replaces the
+pods. A pod not replaced yet therefore runs this command against the scripts of
+another addon version. One from before the readiness script existed only has
+the ping script, which was its readiness probe: fall back to that rather than
+fail on a missing file, which leaves the pod unready, and KubeBlocks does not
+replace a pod that is not ready, so the move never finishes.
+
+A probe or hook must only name a script every version a pod can meet has, or
+check for it first like this.
+*/}}
+{{- define "falkordb.readinessProbeCommand" -}}
+- /bin/bash
+- -c
+- |
+  if [ -f /scripts/falkordb-readiness.sh ]; then
+    exec /scripts/falkordb-readiness.sh
+  fi
+  exec /scripts/falkordb-ping.sh
 {{- end }}
 
 {{- define "falkordb.config.reconfigureAction" -}}
@@ -296,6 +324,11 @@ The `default` system account, rendered under whichever spelling of the password
 policy field the target KubeBlocks release serves. See `systemAccountPasswordField`
 in values.yaml - an unknown field here is pruned rather than rejected, which
 leaves the server passwordless, so the name has to match the release.
+
+There is no `seed`: KubeBlocks derives the password from the seed alone, so a
+fixed one gave every cluster the same password. Without it each cluster gets a
+password of its own. KubeBlocks keeps the password of an account it already
+created, so clusters made with the seed keep theirs until it is changed.
 */ -}}
 {{- define "falkordb.systemAccounts" -}}
 systemAccounts:
@@ -306,7 +339,6 @@ systemAccounts:
       numDigits: 5
       numSymbols: 0
       letterCase: MixedCases
-      seed: 5wM4uhmKV1Ohy087
 {{- end -}}
 
 {{- define "kblib.syncer.policyRules" -}}

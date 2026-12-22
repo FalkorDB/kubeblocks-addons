@@ -80,7 +80,15 @@ io-threads-do-reads yes
 cluster-enabled yes
 cluster-config-file /data/nodes.conf
 cluster-allow-replica-migration no
-cluster-node-timeout 5000
+# How long a node may go without answering the cluster bus before the others
+# mark it failed and promote its replica. FalkorDB can hold the server thread
+# for many seconds while it builds a large index, on the primary and again on
+# each replica as it replays the build; at 5000 a busy primary was failed over
+# mid-build. 30000 also outlasts a primary's restart (back in about 12 s), so
+# a restarted primary is not failed over either; a primary that
+# is really gone is failed over about 30 s after it went. A build that holds
+# the server thread for longer than 30 s still gets its primary failed over.
+cluster-node-timeout 30000
 cluster-replica-validity-factor 0
 cluster-require-full-coverage yes
 cluster-allow-reads-when-down no

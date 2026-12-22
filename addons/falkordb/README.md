@@ -191,6 +191,138 @@ kubectl get cd falkordb -oyaml | yq '.spec.topologies[] | select(.name=="replica
 The same order applies to updates, including starting a stopped cluster: a
 FalkorDB replica with data refuses to start while no Sentinel is up.
 
+#### Sentinel settings
+
+The Sentinels monitor the primary with the settings below. Set them for one
+database through `env` on its FalkorDB (data) component, when the cluster is
+created. KubeBlocks adds that env to every container of the component, the
+lifecycle actions included, and the `postProvision` action registers the
+primary with these values:
+
+| Env | Sentinel setting | Default |
+|---|---|---|
+| `SENTINEL_QUORUM` | quorum (`SENTINEL monitor`, then `SENTINEL SET`) | `2` |
+| `SENTINEL_DOWN_AFTER_MILLISECONDS` | `down-after-milliseconds` | `30000` |
+| `SENTINEL_FAILOVER_TIMEOUT` | `failover-timeout` (ms) | `60000` |
+| `SENTINEL_PARALLEL_SYNCS` | `parallel-syncs` | `1` |
+
+```yaml
+# snippet of cluster.yaml
+spec:
+  componentSpecs:
+    - name: falkordb
+      env:
+        - name: SENTINEL_DOWN_AFTER_MILLISECONDS
+          value: "30000"
+```
+
+Each value has to be a positive integer of at most 2147483647; any other value
+fails the registration, so the cluster does not come up with a setting nobody
+asked for. Keep the quorum at most the number of Sentinels, or no failover can
+ever happen.
+
+`down-after-milliseconds` is how long the primary has to stay unreachable
+before it is failed over. The 30 s default rides out a primary that restarts:
+it is back in about 5 s, and with a shorter time Sentinel fails it over just
+after it has restarted and taken writes, which the failover then discards. A
+primary that is really gone (a lost node) is failed over about 30 s after it
+went.
+
+The settings are applied when the cluster is created. A Sentinel that joins
+later, or one rebuilt with the `falkordb-register-to-sentinel` OpsDefinition,
+copies them from the Sentinels already running, so a change made later with
+`SENTINEL SET` on every Sentinel is kept. The start script reads
+`down-after-milliseconds` from the Sentinels, and the switchover reads both
+`down-after-milliseconds` and `failover-timeout`; each uses the env only when no
+Sentinel answers. The switchover pauses writes for at most the
+`down-after-milliseconds` and watches a failover for the `failover-timeout` and
+15 s more.
+
+#### Switchover
+
+A switchover loses no acknowledged write when it completes within the write
+pause: it pauses writes on the primary (`CLIENT PAUSE <down-after-milliseconds>
+WRITE`), waits until every replica it can reach, and the candidate, has applied
+the primary's whole `master_repl_offset`, asks Sentinel to fail over, makes the
+old primary a replica of the new one (a partial resync through PSYNC2) and
+unpauses. When the replicas don't catch up within the pause, it unpauses and
+fails without promoting anything. A failover that hasn't switched by the end of
+the pause is still watched, and the old primary demoted as soon as it does;
+writes it took in between may be lost, and the outcome says so.
+
+Each run that paused writes prints one line in its output
+(`/tmp/switchover.log`) and tries to append it to the log of the container it
+runs in. KubeBlocks runs the switchover action in the `kbagent` container of
+the old primary's pod (with the `falkordb` container's mounts), so the line is
+in that container's log (`kubectl logs -n <namespace> <old primary> -c
+kbagent`). Writing to that log is best effort: when it fails, the run goes on
+and only its own output has the line.
+
+```
+falkordb-switchover-outcome {"version":1,"result":"succeeded","at":"2026-12-07T10:00:00Z","oldPrimary":"db-falkordb-0","newPrimary":"db-falkordb-1","newPrimaryAddress":"db-falkordb-1.db-falkordb-headless.ns.svc.cluster.local:6379","writePauseMs":840,"writePauseLimitMs":30000,"pauseExpired":false,"handoverOffset":184211,"newPrimarySecondReplOffset":184212}
+```
+
+`writePauseMs` is how long writes were paused, never more than
+`writePauseLimitMs`, the most they could be. `handoverOffset` is the primary's
+replication offset that every replica had reached while writes were paused,
+and `newPrimarySecondReplOffset` the new primary's `second_repl_offset`, or
+`null` when it couldn't be read. It is at least `handoverOffset + 1` when the
+new primary had everything the replicas had while writes were paused, and can
+be a few bytes more: the old primary still sends replication PINGs while
+writes are paused, but no client write. `pauseExpired` is true when the failover went ahead but the pause ran
+out before the old primary was demoted, so it may have taken writes that are
+lost; a run that stopped before failing over (replicas not caught up) leaves
+it false. `newPrimary` and `newPrimaryAddress` are there whenever Sentinel
+switched the primary, even in a failed run; when the run then confirmed which
+pod is the primary (the candidate, or another replica), they and
+`newPrimarySecondReplOffset` all describe that pod. A failed run has
+`"result":"failed"` and a `reason`: `replicas-not-caught-up`,
+`sentinel-did-not-switch`, `old-primary-not-demoted` (the pause ran out before
+the old primary became a replica), `candidate-not-promoted` (another replica
+is the primary), `candidate-unconfirmed` (the switch happened, but no pod
+could be confirmed as the primary afterwards) or `interrupted` (the run was
+stopped, as by the preStop hand-over's timeout, before it finished; writes stay
+paused until the pause ends on its own, and `pauseExpired` is true when
+Sentinel had been asked to fail over and the old primary was not yet seen to
+be a replica).
+
+#### Default password
+
+Unless the Cluster names a Secret for the `default` account, KubeBlocks
+generates its password, a different one for each cluster. Releases of this
+addon before this change generated it from a fixed seed, and KubeBlocks
+derives the password from the seed alone, so every cluster they created has
+the same password, which anyone who reads this chart can work out. Moving such
+a cluster to a newer release keeps that password, since KubeBlocks doesn't
+regenerate the password of an account it already created. Restoring one of
+its backups can bring back the password it was taken with too. Such a cluster
+keeps the shared password until it is changed.
+
+KubeBlocks generates the password with Go's `math/rand`, seeded from the
+current time, not with a cryptographic random generator, and the password is
+10 characters long. To use a stronger one, put it in a Secret and name the
+Secret in the component's `systemAccounts`. The Sentinel component has a
+`default` account of its own, so give it one separately if it should use a
+Secret too:
+
+```yaml
+# snippet of cluster.yaml
+spec:
+  componentSpecs:
+    - name: falkordb
+      systemAccounts:
+        - name: default
+          secretRef:
+            name: falkordb-default-password  # holds a `password` key
+            namespace: demo
+    - name: falkordb-sent
+      systemAccounts:
+        - name: default
+          secretRef:
+            name: falkordb-sent-default-password
+            namespace: demo
+```
+
 #### Move a replication cluster to another addon version
 
 Each addon version installs its own ComponentDefinitions, such as
@@ -1562,6 +1694,261 @@ spec:
       serviceVersion: 4.12.5
       stop: false # set to `true` to stop all components
 ```
+
+#### Follow a primary outside the cluster
+
+A replication cluster can replicate from a primary it doesn't run, such as a
+FalkorDB in another Kubernetes cluster, as a warm standby. Set these on the
+FalkorDB component's `env`:
+
+| Variable | Meaning |
+| --- | --- |
+| `REPLICATION_MODE` | `follower` to replicate from the source, `fenced` to follow nothing. |
+| `REPLICATION_SOURCE_HOST` | The source primary's address, required for `follower`. Use an address that follows the primary, such as the source's primary Service behind external DNS, so a failover there doesn't strand the follower. |
+| `REPLICATION_SOURCE_PORT` | The source's port, `6379` by default. |
+| `REPLICATION_SOURCE_USER` | The source's replication user, `kbreplicator` for a source run by this addon. Defaults to this cluster's own. |
+| `REPLICATION_SOURCE_PASSWORD` | Its password, from a Secret (`secretKeyRef`). For a source run by this addon, it's the `password` of the source's `<cluster>-falkordb-account-default` Secret, copied over. Without it, the follower uses its own replication password. |
+
+```yaml
+# snippet of cluster.yaml
+  componentSpecs:
+    - name: falkordb
+      env:
+        - name: REPLICATION_MODE
+          value: follower
+        - name: REPLICATION_SOURCE_HOST
+          value: falkordb-primary.east.example.com
+        - name: REPLICATION_SOURCE_USER
+          value: kbreplicator
+        - name: REPLICATION_SOURCE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: east-falkordb-replication
+              key: password
+```
+
+In either mode:
+
+- every pod starts as a replica (of the source, or of `fenced.invalid`, which
+  never resolves) with `replica-priority 0` and `replica-read-only yes`, so it
+  serves reads, refuses writes with `READONLY`, and Sentinel never promotes it
+  (an operator still can by hand, see below). A reconfigure that would change
+  either is refused;
+- the cluster's Sentinels stop monitoring it: each pod that starts asks them to
+  `SENTINEL REMOVE` it, since a Sentinel would otherwise point the pods back at
+  a local primary. The Sentinel account on each pod also loses `SLAVEOF`, so a
+  Sentinel that couldn't be asked can't redirect a pod either;
+- a pod that runs as master, once promoted, holds the `primary` role (the
+  lowest of them, if two were promoted by hand).
+  Otherwise the pod with the lowest ordinal that answers holds it, because
+  KubeBlocks needs one to finish provisioning and the primary Service needs an
+  endpoint: ordinal 0, or the next pod while ordinal 0 is down. It's a replica
+  like the others and takes no writes. Switchover and registering to Sentinel
+  do nothing.
+
+A fenced cluster keeps its data, so it is the state to put a former primary in
+before deciding what to do with it. Changing the mode or the source restarts
+the pods. Setting `REPLICATION_MODE` on a cluster that has a primary isn't
+supported yet: fence it. It works in the `replication` and `standalone`
+topologies; sharded clusters don't support it.
+
+To give a fenced cluster a primary of its own again, run the
+`falkordb-promote` operation, then take `REPLICATION_MODE` and the
+`REPLICATION_SOURCE_*` variables away. If the source still runs, fence it
+first: its Sentinels know this cluster's pods as replicas of their primary,
+and turn a promoted pod back into one whenever they can log in to it. Each
+pod of a fenced source asks its Sentinels to forget the source as it starts,
+which is best effort. Wait until every source pod has restarted fenced
+(`INFO replication` shows `master_host:fenced.invalid`), then check that
+`SENTINEL MASTERS` on each of the source's Sentinels lists nothing; run
+`SENTINEL REMOVE <source component>` on any that still does.
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-promote
+spec:
+  clusterName: falkordb
+  type: Custom
+  custom:
+    opsDefinitionName: falkordb-promote
+    components:
+      - componentName: falkordb
+```
+
+It runs on the pod that holds the `primary` role and:
+
+1. refuses unless `REPLICATION_MODE` is `fenced`; when another pod already
+   runs as master; when a pod answers with an error, such as `NOAUTH`, so its
+   role is unknown; when this pod was promoted by hand behind another pod; or
+   when a pod still replicates from the source, because it hasn't restarted
+   fenced yet and would log in to the promoted pod with the source's account;
+   or while a Sentinel other than this cluster's own is logged in to a pod
+   (`CLIENT LIST` shows it as `name=sentinel-…`), most likely the source's,
+   which would turn the promoted pod back into a replica;
+2. reads every pod's replication offset. If another pod received more of the
+   old source's stream, this pod replicates from it until it has caught up.
+   A fenced replica can't serve a sync, so the pod ahead runs as master for
+   that time, with its client writes paused (`CLIENT PAUSE … WRITE`), and
+   becomes a replica of this pod straight after it is promoted. A promotion
+   that finds the pause may have run out before then fails. The `primary` role can
+   move to it for that time; the pause keeps a client that follows the role
+   waiting rather than writing to it. A promotion that fails
+   points it back at `fenced.invalid`, and leaves it paused, with a warning,
+   if that fails; one that is killed in between leaves it a master, which
+   the next run refuses until it is pointed back by hand, unless the
+   `primary` role has moved to it: then the next run promotes that pod, and
+   lifts its pause.
+   Offsets are only compared, not replication IDs: a pod restarted fenced
+   keeps its offset but gets a new replication ID. So a pod left on another
+   history of the source, one cut off while the source failed over, can't be
+   told apart, and may be picked for being ahead;
+3. runs `REPLICAOF NO ONE` on this pod, points the others at it, and sets
+   `replica-priority` back to `100` on every pod;
+4. with Sentinels, gives the Sentinel account `SLAVEOF` and `REPLICAOF` back
+   and registers this pod with every Sentinel, replacing any other address
+   one monitors the cluster at, then checks each one names this pod.
+
+On a cluster without a password the default user gets `REPLICAOF` back
+first. If any step fails, the operation puts back what it changed: the
+Sentinels it registered forget the cluster, the Sentinel account and the
+default user lose `REPLICAOF` again, `replica-priority` goes back to `0`, and
+each pod replicates from what it did before, so the cluster stays fenced.
+Putting back is best effort: a step that fails there, such as a Sentinel or a
+pod that stopped answering, is named in the operation's log with the command
+to run by hand. Check the log of a failed promotion, and the pods' `INFO
+replication`, before you run it again.
+
+It refuses while a pod doesn't answer: that pod may have received more of the
+old source's stream than any pod that does, and it loses that part once it
+follows the new primary. Bring the pod back, or, to promote without it and
+accept that loss, add the parameter `ALLOW_UNREACHABLE_PODS: "true"`:
+
+```yaml
+  custom:
+    opsDefinitionName: falkordb-promote
+    components:
+      - componentName: falkordb
+        parameters:
+          - name: ALLOW_UNREACHABLE_PODS
+            value: "true"
+```
+
+A pod left out follows the new primary once it restarts without
+`REPLICATION_MODE`. Running it again after it succeeded
+changes nothing. Take `REPLICATION_MODE` away soon after: until then a pod
+that restarts is fenced again, and the cluster stops taking writes if that
+pod is the primary. Once it is gone, each pod that restarts asks the others
+and follows the one that runs as master, with or without Sentinels.
+
+Without Sentinels, or when every Sentinel answers and none knows the
+primary, a pod that restarts while no other pod answers goes by the role it
+last ran in, which the role probe keeps in `/data/.kb_last_role`. A Sentinel
+that doesn't answer, or rejects the password, makes the start exit instead.
+The primary takes its role back. In a component with more than one pod, a
+replica waits about a minute for another pod to answer, then exits and is
+restarted, rather than following ordinal 0,
+which may hold older data and would take the role once it starts. A pod with
+no record of its own, such as one last started by an older release of this
+addon, follows ordinal 0 as before.
+
+`REPLICAOF` stays available, so an operator can also promote a pod by hand.
+Fence the cluster first: until `REPLICATION_MODE` is taken away, a pod that
+restarts goes back to what it says, and a follower would resync from the
+source and drop the writes it took. Promote a pod with `REPLICAOF NO ONE`,
+then point the other pods at it with `REPLICAOF`; the `primary` role follows
+it. Sentinel doesn't monitor it until it is registered again, so nothing fails
+it over meanwhile. On a cluster without a password, Sentinel connects as the
+default user, so in either mode that user can't run `REPLICAOF` or `SLAVEOF`
+either: run `ACL SETUSER default +replicaof +slaveof` on every pod first, the
+one you promote and each one you point at it.
+
+With TLS, the follower checks the source's certificate against its own CA, so
+both have to share one.
+
+#### Failure detection in a sharded cluster
+
+A shard's primary can be failed over only once the other nodes have not heard
+from it on the cluster bus for `cluster-node-timeout`, 30 s by default. FalkorDB can
+hold its server thread for many seconds at a time while it builds a large
+index, such as a full-text index over a large text property, and each replica
+does the same when it replays the build. With a shorter timeout the cluster
+takes that busy primary for a dead one and promotes a replica in the middle of
+the build. A node that has not heard from a primary for 30 s in all, counting
+any time it was busy before a restart as well as the restart itself, suspects
+it (`PFAIL`); once a majority of the primaries suspect it, the cluster marks it
+failed (`FAIL`) and a replica of it stands for election. A restart took about
+12 s in the e2e tests, so a primary that restarts while it is answering is back
+in time. A primary that is silent for longer, whether really gone or held by a
+build, is failed over a few seconds after it is marked failed, provided a
+replica of it is up and a majority of the primaries vote for that replica. A
+replica that does not win retries the election; until one wins or the primary
+comes back, the primary's slots are unavailable.
+
+The pod's readiness probe allows the same time: a PING that takes several
+seconds does not make the pod not ready, and about 30 s without an answer does.
+The pod is never restarted for not answering. The probe's window is fixed: with
+a larger `cluster-node-timeout`, a busy pod shows not ready after about 30 s
+while the cluster still counts it as up, and is ready again once it answers.
+
+A replica is promoted automatically only once it has been in sync with its
+primary since its server started. `cluster-replica-validity-factor` is 0, so a
+replica stands for election however old its data is, and a new or rebuilt pod
+that is still receiving its first full sync would do so too: it would win with
+no data, and the old primary would then sync from it and drop its own. Every
+server therefore starts with `cluster-replica-no-failover yes`, and the start
+script sets it back to the configured value (`no` unless the database sets it)
+when the pod is a primary that serves slots or a replica whose
+`master_link_status` is `up` and whose replication offset has reached the one
+its primary reported after the link came up (the link is up as soon as a
+partial resync is accepted, before the missed writes have arrived). Until then the pod logs that it can not be
+promoted automatically, and `CONFIG GET cluster-replica-no-failover` reports
+`yes`. A replica that restarts while its primary is gone for good is not
+promoted either, as it never reaches its primary: promote it by hand with
+`CLUSTER FAILOVER TAKEOVER`. A switchover is a manual failover and is not held
+back. The guard covers a server's first sync only: once lifted it stays lifted
+until the server restarts, so a replica that was in sync, lost its link and is
+part-way through a later full resync can still be promoted.
+
+`cluster-node-timeout` is a dynamic parameter. Earlier addon versions set it
+to 5 s; to change it on a database that still runs with that (check with
+`CONFIG GET cluster-node-timeout`), use a Reconfiguring operation whose
+`componentName` is the sharding's name, `shard` in
+`examples/falkordb/cluster-sharding.yaml`. It applies the value with
+`CONFIG SET` and restarts no pod. It also writes the value into every shard's
+`redis.conf`, which each pod reads when it starts, so the value survives a
+restart:
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: falkordb-sharding-node-timeout
+  namespace: demo
+spec:
+  clusterName: falkordb-sharding
+  type: Reconfiguring
+  # KubeBlocks 1.2.0-alpha.1 never finishes a Reconfiguring operation on a
+  # sharding and holds the cluster's other operations behind it; the timeout
+  # lets them through (apecloud/kubeblocks#10459).
+  timeoutSeconds: 600
+  reconfigures:
+  - componentName: shard
+    parameters:
+    - key: cluster-node-timeout
+      value: '30000'
+```
+
+On that KubeBlocks version the new value may not reach every running server.
+Run `CONFIG GET cluster-node-timeout` on every pod of every shard, not one pod
+per shard, and `CONFIG SET cluster-node-timeout 30000` on each pod that reports
+any other value. `CONFIG SET` alone changes only the running server: without the
+Reconfiguring operation a pod that restarts goes back to the value in its
+`redis.conf`.
+
+If an index build still holds a primary for longer than the timeout, raise it
+for the duration of the build and set it back afterwards.
 
 ## Reference
 
